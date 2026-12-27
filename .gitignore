@@ -1,0 +1,17 @@
+target/
+.tmp/
+.env
+.env.*
+/PRIVATE.md
+/ssh.md
+*.der
+*.key
+*.pcm
+*.wav
+*.log
+*.pem
+*.pfx
+*.p12
+peer.txt
+tray.lock
+*.zip
