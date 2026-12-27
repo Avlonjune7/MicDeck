@@ -21,6 +21,16 @@ pub struct Mic {
     pub default: bool,
 }
 
+impl Mic {
+    pub fn label(&self) -> String {
+        if self.default {
+            format!("{}（默认）", self.name)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
 pub fn inputs() -> Result<Vec<Mic>> {
     let host = cpal::default_host();
     let default = host.default_input_device().and_then(|d| d.id().ok());

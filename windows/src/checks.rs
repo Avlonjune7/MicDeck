@@ -21,6 +21,59 @@ fn default_id() -> Result<String> {
 }
 
 #[tokio::test]
+async fn reconnect_policy_does_not_resume_audio() -> Result<()> {
+    timeout(Duration::from_secs(12), async {
+        let temp = tempfile::tempdir()?;
+        let a = temp.path().join("client");
+        let b = temp.path().join("server");
+        for d in [&a, &b] {
+            micdeck_core::init_identity(d)?;
+        }
+        fs::copy(a.join("cert.der"), b.join("peer.der"))?;
+        fs::copy(b.join("cert.der"), a.join("peer.der"))?;
+        let server = micdeck_core::server(&b, "127.0.0.1:0".parse()?)?;
+        let (tx, actions) = mpsc::unbounded_channel();
+        let (ui, mut states) = mpsc::unbounded_channel();
+        let (setting, reconnect) = tokio::sync::watch::channel(false);
+        let client = worker::run(a, server.local_addr()?, actions, ui, reconnect);
+        let check = async {
+            for generation in 1..=3 {
+                if generation > 1 {
+                    assert!(matches!(states.recv().await, Some(State::Connecting)));
+                }
+                let conn = server.accept().await.unwrap().await?;
+                let (mut out, mut input) = conn.accept_bi().await?;
+                micdeck_core::accept_hello(&mut out, &mut input).await?;
+                assert!(matches!(states.recv().await,Some(State::Muted(g,_)) if g==generation));
+                if generation == 3 {
+                    tx.send(Action::Quit)?;
+                    assert_eq!(micdeck_core::read_control(&mut input).await?, Control::Bye);
+                    micdeck_core::ack(&mut out).await?;
+                    conn.closed().await;
+                } else {
+                    conn.close(0u32.into(), b"deliberate test disconnect");
+                    assert!(matches!(states.recv().await, Some(State::Offline(_))));
+                    if generation == 1 {
+                        assert!(
+                            timeout(Duration::from_millis(2250), states.recv())
+                                .await
+                                .is_err()
+                        );
+                        tx.send(Action::Retry)?;
+                    } else {
+                        setting.send(true)?;
+                    }
+                }
+            }
+            Ok::<_, anyhow::Error>(())
+        };
+        tokio::try_join!(client, check)?;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 #[ignore = "reads WASAPI sample timing and transmits synthetic markers to the paired test receiver"]
 async fn timing() -> Result<()> {
     let dir = PathBuf::from(env::var("MD_DIR")?);
@@ -84,9 +137,13 @@ async fn run_lifecycle() -> Result<()> {
     let (tx, actions) = mpsc::unbounded_channel();
     let (ui, mut states) = mpsc::unbounded_channel();
     let id = default_id()?;
-    let client = worker::run(a, listener.local_addr()?, actions, ui);
+    let (_auto, reconnect) = tokio::sync::watch::channel(true);
+    let client = worker::run(a, listener.local_addr()?, actions, ui, reconnect);
     let test = async {
         for generation in 1..=2 {
+            if generation > 1 {
+                assert!(matches!(states.recv().await, Some(State::Connecting)));
+            }
             let conn = listener.accept().await.unwrap().await?;
             let (mut out, mut input) = conn.accept_bi().await?;
             micdeck_core::accept_hello(&mut out, &mut input).await?;

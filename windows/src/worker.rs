@@ -6,18 +6,23 @@ use anyhow::{Context, Result, bail};
 use micdeck_core::Control;
 use std::{net::SocketAddr, path::PathBuf, time::Duration};
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender},
+    sync::{
+        mpsc::{UnboundedReceiver, UnboundedSender},
+        watch,
+    },
     time::{Instant, sleep, sleep_until},
 };
 
 pub enum Action {
     Start(u64, String),
     Mute,
+    Retry,
     Quit,
 }
 
 #[derive(Clone, Debug)]
 pub enum State {
+    Connecting,
     Offline(String),
     Muted(u64, String),
     Live,
@@ -30,10 +35,14 @@ pub async fn run(
     addr: SocketAddr,
     mut actions: UnboundedReceiver<Action>,
     ui: Ui,
+    mut reconnect: watch::Receiver<bool>,
 ) -> Result<()> {
     let ep = link::endpoint(&dir, addr)?;
     let mut generation = 0;
     loop {
+        if generation > 0 {
+            ui.send(State::Connecting)?;
+        }
         let connect = Link::connect(&ep, addr);
         tokio::pin!(connect);
         let result = loop {
@@ -54,13 +63,18 @@ pub async fn run(
             }
             Err(e) => e,
         };
-        ui.send(State::Offline(format!("已停麦，重连中 · {error}")))?;
+        ui.send(State::Offline(format!("未连接 · {error}")))?;
         let delay = sleep(Duration::from_secs(2));
         tokio::pin!(delay);
         loop {
             tokio::select! {
-                _=&mut delay=>break,
-                a=actions.recv()=> if matches!(a,None|Some(Action::Quit)){return Ok(())}
+                _=&mut delay, if *reconnect.borrow() =>break,
+                r=reconnect.changed()=>if r.is_err(){return Ok(())},
+                a=actions.recv()=> match a {
+                    None|Some(Action::Quit)=>return Ok(()),
+                    Some(Action::Retry)=>break,
+                    _=>{}
+                }
             }
         }
     }

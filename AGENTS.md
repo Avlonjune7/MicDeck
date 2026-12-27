@@ -14,6 +14,28 @@ cargo build --release --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 ```
 
+## 构建单文件版本
+
+Windows x64 使用 Rust MSVC 和 Windows 10/11 SDK（含 rc.exe）。用相同提交、锁文件和版本在 Debian 13 amd64 原生构建接收端。将 `target/release/micdeck-linux` 通过可信渠道复制到 Windows 的 `.tmp/micdeck-linux`，核对两端 SHA-256。发布构建在两端用 Rust 的 `--remap-path-prefix` 映射编译目录和用户目录。
+
+Windows 构建脚本会压缩接收端和第三方声明，资源编译器写入图标、窗口、DPI 清单及版本信息。按两个目标的 Cargo 依赖和实际 Rust 工具链准备 UTF-8 许可声明。未提供接收端时仅供开发和测试，不能用于首次配对或发布。
+
+```powershell
+$env:MICDECK_RECEIVER = (Resolve-Path .tmp/micdeck-linux).Path
+$env:MICDECK_NOTICES = (Resolve-Path .tmp/THIRD-PARTY-NOTICES.txt).Path
+cargo test --workspace --release --locked
+cargo build --release --locked -p micdeck
+python -B tools/test_gui.py target/release/micdeck.exe
+```
+
+[GUI 测试](tools/test_gui.py) 使用临时配置和不可见的独立 Windows 桌面。可追加截图目录，只截取测试窗口。另测登录快捷方式的创建、更新和撤销，避免改动当前用户的真实启动项。用 [配对入口](windows/src/pair.rs) 经 OpenSSH 发送 ELF、[单元](linux/systemd/micdeck-linux.service) 和发送端公证书，保留 [安装脚本](linux/install.sh) 的字节数、单元摘要与冲突检查。更新单元时同步摘要并重验。默认不开麦，只有明确确认且已保存设备时允许启动首次连接开麦。窗口与托盘通过 [桌面状态](windows/src/desktop.rs) 共用一个连接和一套控制动作。
+
+Debian 用下列命令运行隔离安装测试。需要 Python 3、Bubblewrap、DBus、PipeWire 和相应桌面工具。测试私有网络、用户目录与音频图，使用真实 ELF、录音器和单元校验，用户管理器启停使用替身。另用真实用户管理器验证部署。Windows 的 `pair::tests::isolated_install` 仅可接收已隔离的测试包装器，设置 `MD_INSTALL_FIXTURE`、`MD_TEST_SSH`、仓库 `.tmp` 下的新 `MD_DIR` 和专用 47832 端口的 `MD_ADDR`。包装器需将安装环境与已部署服务完全隔开。
+
+```sh
+python3 -B linux/tests/install.py target/release/micdeck-linux
+```
+
 ## 硬件验收
 
 在没有其他 MicDeck 实例的 Debian 图形会话中运行。用真实录音入口检查两档缓冲、错误会话、静音、重连、设备释放和默认路由。保持原测试阈值。
@@ -32,4 +54,6 @@ python tools/measure.py debian $env:MD_DIR $env:MD_ADDR 2001 60
 cargo test --locked --release -p micdeck -- --ignored --exact tray::paired_tray --nocapture
 ```
 
-双机验证时用不同会话编号，结合接收端计数区分网络、队列、设备和测量损失。RustDesk 联测需已连接的隔离桌面，测试中文和多行代码双向复制、滚动、组合键、缩放、分别退出及 2K 60/120 Hz 对照。不能从音频数据推断视频帧率。交付包只含 [README](README.md)、[安装说明](INSTALL.md)、[配对脚本](tools/Pair.ps1)、两端 release 可执行文件、[用户单元](linux/systemd/micdeck-linux.service)、项目许可证和第三方许可声明。发布前重映射编译路径，排除机器名、用户目录、身份材料和测试数据。
+双机验证时用不同会话编号，结合接收端计数区分网络、队列、设备和测量损失。RustDesk 联测需已连接的隔离桌面，测试中文和多行代码双向复制、滚动、组合键、缩放、分别退出及 2K 60/120 Hz 对照。不能从音频数据推断视频帧率。
+
+交付入口见 [安装说明](INSTALL.md)。[PowerShell 兼容脚本](tools/Pair.ps1) 供旧调用方与隔离试跑使用。正式发版只附 `MicDeck.exe` 和 `SHA256SUMS`。验证 Windows GUI 子系统、版本、内嵌许可、导出接收端和单元的原始字节，排除机器名、用户目录、身份材料和测试数据。发布后匿名下载复验。

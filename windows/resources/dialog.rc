@@ -1,0 +1,70 @@
+#pragma code_page(65001)
+#include <winres.h>
+#include "ids.h"
+#ifndef SS_REALSIZECONTROL
+#define SS_REALSIZECONTROL 0x40
+#endif
+#ifndef SS_NOPREFIX
+#define SS_NOPREFIX 0x80
+#endif
+#include "version.h"
+
+1 RT_MANIFEST "resources/app.manifest"
+LOGO ICON "micdeck.ico"
+MUTED_ICON ICON "muted.ico"
+LIVE_ICON ICON "live.ico"
+OFFLINE_ICON ICON "offline.ico"
+1 VERSIONINFO
+FILEVERSION MD_NUMERIC
+PRODUCTVERSION MD_NUMERIC
+FILEOS VOS_NT_WINDOWS32
+FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "MicDeck"
+            VALUE "FileVersion", MD_VERSION
+            VALUE "InternalName", "MicDeck"
+            VALUE "OriginalFilename", "MicDeck.exe"
+            VALUE "ProductName", "MicDeck"
+            VALUE "ProductVersion", MD_VERSION
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
+
+PANEL DIALOGEX 0, 0, 266, 263
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "MicDeck"
+FONT 9, "Microsoft YaHei UI", 400, 0, 134
+BEGIN
+    ICON LOGO, BADGE, 16, 13, 22, 20, SS_REALSIZECONTROL
+    LTEXT "连接 Debian", TITLE, 44, 10, 208, 17, SS_NOPREFIX
+    LTEXT "通过局域网共享这台电脑的麦克风", NOTE, 44, 28, 208, 13, SS_NOPREFIX
+    LTEXT "Windows 麦克风", -1, 16, 49, 230, 12
+    COMBOBOX MIC, 16, 63, 192, 105, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    PUSHBUTTON "刷新", REFRESH, 213, 62, 37, 13
+    LTEXT "Debian 地址或 SSH 别名", HOST_LABEL, 16, 87, 129, 12
+    EDITTEXT HOST, 16, 101, 130, 17, ES_AUTOHSCROLL
+    LTEXT "SSH 用户名（可选）", USER_LABEL, 154, 87, 96, 12
+    EDITTEXT USER, 154, 101, 96, 17, ES_AUTOHSCROLL
+    LTEXT "使用已信任的 SSH 连接，按当前用户安装接收端。", HINT, 16, 122, 234, 13, SS_NOPREFIX
+    LTEXT "Debian 接收端", ENDPOINT, 16, 87, 230, 12, NOT WS_VISIBLE
+    LTEXT "", ADDRESS, 16, 101, 234, 15, NOT WS_VISIBLE | SS_NOPREFIX
+    LTEXT "在 Debian 的录音应用中选择 MicDeck。", VOLUME_INFO, 16, 120, 234, 14, NOT WS_VISIBLE | SS_NOPREFIX
+    CONTROL "连接并配置", PRIMARY, "Button", BS_OWNERDRAW | WS_TABSTOP, 16, 140, 234, 23
+    LTEXT "启动与后台", PREFS, 16, 175, 234, 13
+    AUTOCHECKBOX "登录时自启", LOGIN, 16, 191, 112, 13
+    AUTOCHECKBOX "登录时静默启动", SILENT, 142, 191, 108, 13
+    AUTOCHECKBOX "断线自动重连", RETRY, 16, 207, 112, 13
+    AUTOCHECKBOX "关闭窗口时收起到托盘", CLOSE_TRAY, 142, 207, 108, 13
+    AUTOCHECKBOX "启动后自动开麦", AUTO_MIC, 16, 223, 110, 13
+    LTEXT "重连后保持静音", WARNING, 142, 224, 108, 13
+    PUSHBUTTON "开源许可", LICENSES, 16, 241, 52, 15
+    PUSHBUTTON "退出", EXIT_APP, 211, 241, 39, 15
+END

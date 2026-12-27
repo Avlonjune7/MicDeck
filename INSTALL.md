@@ -1,83 +1,98 @@
 # MicDeck 安装与使用
 
-把一台 Windows 电脑的麦克风通过局域网送到一台 Debian 13 电脑。Linux 应用在录音设备里选择 **MicDeck** 即可。RustDesk 继续独立运行，MicDeck 不接触远控画面、键盘和剪贴板。
+## 第一次使用
 
-**关闭 RustDesk 窗口不会停麦。** 请看 Windows 托盘。灰色斜线表示未连接，蓝色斜线表示已连接并停麦，红色麦克风表示正在传音。启动和重连都默认静音。所有能使用 Linux 录音源的本地应用都可能收到声音。
+1. 准备一台 Windows x64 和一台已登录桌面的 Debian 13 amd64。两台电脑要能通过局域网直连，Debian 端使用 UDP 47831。
+2. 在 Windows 上确认 OpenSSH 能免交互登录目标桌面用户。首次连接请通过可信渠道核对主机指纹。可以使用已有 SSH 别名、密钥或 SSH 代理，MicDeck 不保存 SSH 密码。
+3. 从 [最新版本](https://github.com/Avlonjune7/MicDeck/releases/latest) 下载 **MicDeck.exe** 到长期保留的文件夹。可在文件属性中查看版本。程序未做代码签名，建议用同版 `SHA256SUMS` 核对 SHA-256。
+4. 双击程序，选择麦克风，输入 Debian 的局域网 IPv4 或 SSH 别名。别名已配置用户时可留空用户名。点击 **连接并配置**。程序通过 SSH 安装内嵌的接收端，启用当前用户的服务，并验证音频连接。
+5. 看到 **已连接 · 静音** 后，在 Debian 应用中选择 **MicDeck**，再点 Windows 端的 **开启麦克风**。第一次配对完成时保持静音。
 
-## 首次配对
-
-使用 Windows x64、PowerShell 7 和已能登录 Debian 桌面用户的 OpenSSH。Debian x86-64 的用户会话需有 PipeWire、pipewire-pulse、pw-cat、stdbuf、pactl 和 systemd 用户管理器。两台机器需能直连，正式服务使用 UDP 47831。请仅在可信局域网内开放。
-
-从 [GitHub Releases](https://github.com/Avlonjune7/MicDeck/releases/latest) 下载包含两个可执行文件的 MicDeck 压缩包和同版 `SHA256SUMS`。在 PowerShell 7 用以下命令检查摘要，与校验文件中的值一致后再解压到长期保留的目录。
-
-```powershell
-Get-FileHash .\MicDeck-*.zip -Algorithm SHA256
-Get-Content .\SHA256SUMS
-```
-
-在解压后的目录打开 PowerShell 7。示例中的 `debian` 替换成已核对主机身份的 SSH 别名，地址替换为这台 Debian 的局域网 IPv4。配对会在两端分别生成身份，通过 SSH 交换公开证书。不要复制或分享 `key.der`。脚本发现已有身份时会停止。
-
-```powershell
-./Pair.ps1 -SshHost debian -Address 192.168.1.20
-```
-
-脚本为当前 Debian 用户安装并启用 `micdeck-linux.service`，随后启动 Windows 托盘程序。以后双击解压目录里的 `micdeck.exe` 即可。Windows 配对信息存放在 `%LOCALAPPDATA%\MicDeck`，Linux 配对信息存放在 `~/.config/micdeck`。地址改变时退出托盘，更新 Windows 配对目录里的 `peer.txt`，保留端口后再启动。
-
-如需 Windows 登录自启，按 Win + R 打开 `shell:startup`，把 `micdeck.exe` 的快捷方式放进去，使用普通用户权限即可。Debian 用户服务默认随用户管理器启动。
-
-首次安装前也可先试跑。下列命令使用临时身份、临时用户服务和 UDP 47832，发送 3 秒合成音后停止并清理。它不采集真实麦克风。请勿在已有 MicDeck 服务运行时试跑。
-
-```powershell
-./Pair.ps1 -SshHost debian -Address 192.168.1.20 -Trial
-```
+Windows 端只需一个 EXE，使用普通用户权限。Debian 需要 systemd 用户管理器、PipeWire、WirePlumber、pipewire-pulse、pw-cat、pactl、OpenSSL、flock 和 GNU coreutils。安装脚本会先核对地址、已安装的文件和服务，遇到不同配对或不完整安装就停止。
 
 ## 日常使用
 
-1. 点击 Windows 托盘图标，确认勾选的输入设备。启动时选择默认麦克风。需要切换时先静音，拔插后可刷新列表。
-2. 在 Linux 录音应用选择 MicDeck。只支持默认输入的应用可在桌面音频设置里单独指定录音路由。不要修改扬声器。
-3. 点击“开启麦克风”。应用间切换时保持开麦。结束后选择“立即静音”或“退出 MicDeck”。设备异常时检查连接和麦克风权限，刷新并手动重新开麦。
-4. 接收服务运行期间，即使 Windows 已退出，录音设备仍提供静音。要移除设备并取消下次自动启动，在 Debian 执行以下命令。重新启用可将 `disable` 换成 `enable`。
+左键点托盘图标或再次双击程序打开设置。右键菜单可开麦、停麦、刷新和切换麦克风或退出。切换设备前先停麦。拔插设备后刷新列表，确认选择再开麦。
 
-```sh
-systemctl --user disable --now micdeck-linux.service
-```
+| 托盘图标 | 状态 | 如何操作 |
+| --- | --- | --- |
+| 🟢 绿色麦克风 | 正在传音 | 点“立即静音”停止采集 |
+| 🔵 蓝色斜线 | 已连接，静音 | 选好输入设备后点“开启麦克风” |
+| 🔴 红色叉号 | 未连接 | 检查接收端和网络，可手动重连 |
 
-## 已验证范围
+**关闭设置窗口或远控窗口不会自动停麦。** 开麦时，Debian 上有录音权限的应用可能收到声音。需要结束传音时请明确静音或退出 MicDeck。
 
-Windows 发往 Debian 13 的双机测试中，实体麦克风开麦有信号，静音后连续两秒全零。Windows 走有线，Debian 走 Wi-Fi。在默认缓冲下，两次 3 分钟测量各发 18000 个合成标记，录音器分别匹配 17984 和 17994 个。第二次最长连续缺 5 个，约 50 毫秒。无线网络下可能出现短暂断音。
+- 首次配对默认启用登录自启、登录时静默启动、断线自动重连和关闭到托盘。修改后立即保存。静默启动只影响登录时是否显示窗口。
+- 自动开麦默认关闭，需要另行确认。开启后只在下次启动的首次连接成功、托盘就绪且指定麦克风可用时生效。切换麦克风会取消这个选项。重连、设备出错或麦克风缺失都不会自动开麦。
+- 系统默认音频路由保持不变。若应用只能用默认输入，且你希望这些应用都从 Windows 收音，可在 Debian 音频设置里将 MicDeck 选为默认输入。Windows 停麦时，接收服务继续提供静音。
+- Windows 端使用 WASAPI 共享采集。通常可以与通话和游戏同时使用同一麦克风。占用独占模式的应用、设备驱动或麦克风权限仍可能影响采集。
 
-计时从真实 WASAPI 采集时间戳算到 Linux 录音器读取，用合成标记替换声音。两轮 P95 约为 69 和 71 毫秒，校时不确定度约 2.2 和 2.3 毫秒。这些数字不代表实际听写延迟，也不保证其他网络的结果。听写可以正常使用。物理拔插、连续语音的首尾完整性和高负载远控仍需在实际环境验证。
+## AI Agent 与命令行
 
-## 排查与更新
-
-在 Windows 查看可选设备和默认麦克风的本地采集统计。星号标识默认设备。第二条命令采集约一秒，只输出帧数和峰值。若默认虚拟麦克风长期为零，请在托盘里改选实体麦克风，或在 probe 后追加带引号的设备全名进行对照。
+安装前核对用户指定的 SSH 目标。不要索取、上传或交换私钥，不自动信任未知主机，也不要改变全局防火墙或默认录音设备。可在 PowerShell 中核对摘要，读取输出时使用管道等待 GUI 程序结束。
 
 ```powershell
-./micdeck.exe devices
-./micdeck.exe probe
+$expected = (Get-Content .\SHA256SUMS -Raw).Trim()
+$actual = (Get-FileHash .\MicDeck.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($expected -cne "$actual  MicDeck.exe") { throw 'SHA-256 不匹配，请停止安装' }
+.\MicDeck.exe --version | Out-Host
 ```
 
-若听写提示“麦克风未就绪”，先检查应用是否选择了 MicDeck，以及 Debian 音量面板中的 MicDeck 是否被静音。只有在希望所有使用默认输入的应用都从 Windows 收音时，才将它设为系统默认输入。Windows 停麦时，这些应用也只会收到静音。
+首次配对使用已核对的 SSH 别名替换 `debian`，也可写成 `用户名@IPv4`。如 SSH 经过跳板或 IPv6，可在 SSH 目标后另加一个可直连的 Debian 局域网 IPv4。末尾加 `--no-startup` 可跳过创建 Windows 自启快捷方式。
 
-在 Debian 检查设备和服务。若 Windows 一直显示重连，检查地址、UDP、防火墙、配对证书及是否已有另一发送实例。程序不自动变更网络或音频设置。
+```powershell
+.\MicDeck.exe pair debian | Out-Host
+if ($LASTEXITCODE) { throw '配对未完成，请检查错误提示' }
+```
+
+成功时已核对接收服务、虚拟输入和双向认证音频握手，并启动静音托盘。针对已配对的机器，直接运行现有 EXE 并查看连接状态。不要再次配对或删除身份。可用以下命令在 Debian 复核。
 
 ```sh
+systemctl --user is-active micdeck-linux.service
+systemctl --user is-enabled micdeck-linux.service
 pactl list short sources
-pactl get-default-source
 pactl get-source-mute MicDeck
-systemctl --user status micdeck-linux.service
+pactl get-default-source
+```
+
+`--settings` 打开设置，`--startup` 按登录偏好启动，`--silent` 在已配对时直接进托盘。`licenses` 输出内嵌许可，`devices` 列出输入设备，`probe` 会短暂打开默认麦克风，只输出本机帧数和峰值。
+
+## 排障
+
+- **SSH 未获信任或登录失败**。先确认能从 Windows 用同样的目标登录该 Debian 桌面用户。系统 OpenSSH 应安装在 Windows 的 System32 或 Program Files 下。SSH 连接会使用批处理模式并严格检查主机密钥。
+- **配对中断**。用相同 SSH 目标重试。Windows 会复用本次临时身份，Debian 只会为相同公证书返回已有安装信息。若提示已绑定另一台电脑，请先核实原配对。不要删除 `key.der` 来重试。
+- **未连接**。确认 UDP 47831 可达、接收服务 active，且没有第二个发送实例。若 Debian 地址改变，退出 Windows 托盘，更新 `%LOCALAPPDATA%\MicDeck\peer.txt` 中的 IP，保留端口再启动。
+- **麦克风未就绪或听不到声音**。确认 Windows 已开麦且选对设备。若默认虚拟麦克风长期无信号，改选实体麦克风。检查 Debian 音量面板中 MicDeck 是否静音，以及录音应用的设备与权限。需要时查看用户服务最近的日志。
+
+```sh
 journalctl --user -u micdeck-linux.service -n 20
 ```
 
-升级时退出托盘，停止用户服务。若配置了 Windows 登录自启，请同步检查快捷方式的目标路径。保留两端配对目录，替换 Windows 程序、Debian 的 `~/.local/bin/micdeck-linux` 和 `~/.config/systemd/user/micdeck-linux.service`，再执行下列命令。回退时同样替换回上一对程序和服务单元。卸载时先停用服务，恢复之前手动调整的默认输入，再移除这两个文件、Windows 自启快捷方式和解压目录。确认无需恢复配对后，才删除两端的 MicDeck 配对目录。
+## 更新与卸载
+
+0.2 支持沿用 0.1 的配对和协议。更新前备份两端程序和用户单元，退出 Windows 托盘。保留 Windows 的 `%LOCALAPPDATA%\MicDeck` 和 Debian 的 `~/.config/micdeck`。将新版 EXE 放回固定位置。若旧版自启快捷方式没有 `--startup` 参数，或移动过 EXE，打开设置，把登录自启关掉再打开。
+
+需要同步升级 Debian 时，可以从已校验的 EXE 导出接收程序和用户单元。导出目录必须尚不存在。
+
+```powershell
+.\MicDeck.exe export-receiver .\receiver | Out-Host
+```
+
+通过可信 SSH 通道把这两个文件放到 Debian 的暂存目录。停止 `micdeck-linux.service` 后，替换 `~/.local/bin/micdeck-linux` 和 `~/.config/systemd/user/micdeck-linux.service`，确保前者对当前用户可执行。用下列命令重新加载并启动，然后打开 Windows 程序复核。回退时换回备份文件，保留配对目录。
 
 ```sh
 systemctl --user daemon-reload
 systemctl --user start micdeck-linux.service
 ```
 
-## 音频路径
+卸载时先关闭 Windows 登录自启并从托盘退出，恢复之前手动调整的默认输入。在 Debian 执行以下命令后移除程序和服务文件，最后删除 Windows EXE。仅在不再需要原配对时清理两端身份目录。
 
-CPAL 通过 WASAPI 读取选中的麦克风，混音并转换为 48 kHz 单声道 16 位 PCM。每 10 毫秒通过双向证书认证的 QUIC 发送 960 字节音频，控制指令走可靠流。接收缓冲默认 20 毫秒，迟到包丢弃，缺口补静音。发包间隔不代表端到端延迟。
+```sh
+systemctl --user disable --now micdeck-linux.service
+```
 
-Debian 使用系统 `pw-cat` 创建 PipeWire 虚拟输入源，通过进程私有管道供音，禁用自动连接到播放设备。选用这条路径是因为在 PipeWire 1.4.2 上实测 `module-pipe-source` 会在重新录音时保留旧音。MicDeck 不修改系统默认输入输出，不提供系统声音回传、语音识别或远控功能。
+## 音频路径和实测范围
+
+Windows 将麦克风音频转换为 48 kHz 单声道 16 位 PCM，每 10 毫秒通过双向证书认证的 QUIC 发送一帧。接收端以本机时钟输出，默认缓冲 20 毫秒，迟到包丢弃，缺口补静音。PipeWire 虚拟源由 `pw-cat` 提供，不连接扬声器。
+
+在 Windows 有线、Debian 无线的局域网中，0.2 版实体麦克风通过窗口和托盘开关均有信号，停麦后恢复静音。合成音短测接收并播放 299/300 帧，另一次 30 秒测试为 3000/3000 帧。无线波动仍可能造成短暂断音。此前两轮 3 分钟合成标记测量的 P95 约 69 和 71 毫秒，包含校时误差，不代表听写延迟。物理拔插、长时间语音完整性和高负载远控需要按实际环境验证。
