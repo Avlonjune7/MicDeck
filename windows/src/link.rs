@@ -64,9 +64,9 @@ pub async fn tone(dir: &Path, addr: SocketAddr, seconds: u64, session: u64) -> R
     sleep(Duration::from_millis(500)).await;
     link.command(Control::Start(session)).await?;
     let mut pcm = [0; 960];
-    for (i, pair) in pcm.chunks_exact_mut(2).enumerate() {
+    for (i, pair) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
         let x = (12000.0 * (std::f64::consts::PI * i as f64 / 24.0).sin()).round() as i16;
-        pair.copy_from_slice(&x.to_le_bytes());
+        *pair = x.to_le_bytes();
     }
     let start = Instant::now();
     let mut late = Vec::new();

@@ -1,5 +1,5 @@
 use crate::{
-    bundle::{self, UNIT},
+    bundle::{Arch, UNIT},
     link,
     settings::{self, Preferences},
 };
@@ -20,6 +20,7 @@ use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 const INSTALL: &str = include_str!("../../linux/install.sh");
 const PORT: u16 = 47831;
+const PLATFORM_QUERY: &str = "uname -sm";
 
 #[derive(Debug, Clone)]
 pub struct Target {
@@ -47,12 +48,12 @@ impl Target {
         };
         ensure!(
             valid(host) && (user.is_empty() || valid(user)) && host.len() + user.len() < 150,
-            "请输入 Debian 的 IPv4 或 SSH 别名，用户名可留空"
+            "请输入 Linux 的 IPv4 或 SSH 别名，用户名可留空"
         );
         let ip = host.parse::<Ipv4Addr>().ok();
         ensure!(
             ip.is_some() || !host.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
-            "Debian 的 IPv4 地址无效"
+            "Linux 的 IPv4 地址无效"
         );
         let destination = if user.is_empty() {
             host.to_owned()
@@ -97,16 +98,17 @@ fn diagnostic(stderr: &[u8]) -> &'static str {
         .lines()
         .find_map(|s| s.strip_prefix("MICDECK_ERROR "))
     {
-        Some("PLATFORM") => "请使用 Debian 13 amd64 的普通桌面用户登录",
-        Some("ADDRESS") => "请核对 Debian 的局域网 IPv4 和 SSH 目标",
-        Some("SESSION" | "AUDIO") => "请登录 Debian 桌面，确认 PipeWire 和用户服务可用",
-        Some("DEPENDENCY") => "Debian 缺少依赖，请按安装说明检查 pw-cat、pactl 和 OpenSSL",
-        Some("PAIRED" | "CONFLICT") => "Debian 已有其他配对或安装，已停止以保留原配置",
-        Some("SERVICE") => "接收端启动失败，请检查 Debian 用户服务和 UDP 47831",
+        Some("PLATFORM") => "请使用 64 位 Linux（x86-64 或 ARM64）的普通桌面用户登录",
+        Some("BINARY") => "接收程序与目标系统不匹配或无法执行，请核对 Linux 架构和执行权限",
+        Some("ADDRESS") => "请核对 Linux 的局域网 IPv4 和 SSH 目标",
+        Some("SESSION" | "AUDIO") => "请登录 Linux 桌面，确认 PipeWire 和用户服务可用",
+        Some("DEPENDENCY") => "Linux 缺少依赖，请按安装说明检查 pw-cat、pactl 和 OpenSSL",
+        Some("PAIRED" | "CONFLICT") => "Linux 已有其他配对或安装，已停止以保留原配置",
+        Some("SERVICE") => "接收端启动失败，请检查 Linux 用户服务和 UDP 47831",
         Some("BUSY") => "另一项配对正在进行，请稍后重试",
-        Some("ROLLBACK") => "Debian 安装未能完全回滚，请检查用户服务和配对目录",
+        Some("ROLLBACK") => "Linux 安装未能完全回滚，请检查用户服务和配对目录",
         Some("INPUT" | "INTERRUPTED") => "传输中断，请使用相同 SSH 目标重试",
-        Some(_) => "Debian 安装失败，请检查用户目录权限和安装包完整性",
+        Some(_) => "Linux 安装失败，请检查用户目录权限和安装包完整性",
         None if message.contains("Host key verification failed")
             || message.contains("HOST IDENTIFICATION") =>
         {
@@ -119,9 +121,9 @@ fn diagnostic(stderr: &[u8]) -> &'static str {
     }
 }
 
-// Write all three blobs while draining SSH output. Closing stdin is part of the protocol.
-async fn send(target: &Target, receiver: &[u8], cert: &[u8], command: &str) -> Result<Vec<u8>> {
-    let mut child = Command::new(ssh_exe()?)
+fn ssh(target: &Target, command: &str) -> Result<Command> {
+    let mut process = Command::new(ssh_exe()?);
+    process
         .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-T",
@@ -140,9 +142,38 @@ async fn send(target: &Target, receiver: &[u8], cert: &[u8], command: &str) -> R
         .arg(&target.destination)
         .arg(command)
         .kill_on_drop(true)
-        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::piped());
+    Ok(process)
+}
+
+fn platform(bytes: &[u8]) -> Result<Arch> {
+    let mut fields = std::str::from_utf8(bytes)?.split_ascii_whitespace();
+    let (Some("Linux"), Some(machine), None) = (fields.next(), fields.next(), fields.next()) else {
+        bail!("无法识别 Linux 架构，请检查 SSH 目标和登录输出");
+    };
+    Arch::parse(machine)
+}
+
+// Probe before generating a local identity or sending a payload. The installer
+// checks the ELF against the remote machine again on the second connection.
+async fn detect(target: &Target, query: &str) -> Result<Arch> {
+    let mut command = ssh(target, query)?;
+    let output = timeout(
+        Duration::from_secs(15),
+        command.stdin(Stdio::null()).output(),
+    )
+    .await
+    .context("SSH 查询架构超时，请检查目标地址和网络")?
+    .context("无法启动 OpenSSH")?;
+    ensure!(output.status.success(), "{}", diagnostic(&output.stderr));
+    platform(&output.stdout)
+}
+
+// Write all three blobs while draining SSH output. Closing stdin is part of the protocol.
+async fn send(target: &Target, receiver: &[u8], cert: &[u8], command: &str) -> Result<Vec<u8>> {
+    let mut child = ssh(target, command)?
+        .stdin(Stdio::piped())
         .spawn()
         .context("无法启动 OpenSSH")?;
     let mut stdin = child.stdin.take().context("无法打开 SSH 输入流")?;
@@ -198,14 +229,15 @@ fn pending(dir: &Path, target: &Target) -> Result<PathBuf> {
 }
 
 pub fn install(dir: &Path, target: Target, prefs: &Preferences) -> Result<SocketAddr> {
-    let receiver = bundle::receiver()?;
-    let stage = pending(dir, &target)?;
-    let cert = fs::read(stage.join("cert.der"))?;
-    let command = target.remote_command(receiver.len(), cert.len());
+    ensure!(!dir.try_exists()?, "本机已有 MicDeck 配对，未覆盖现有文件");
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?
         .block_on(async {
+            let receiver = detect(&target, PLATFORM_QUERY).await?.receiver()?;
+            let stage = pending(dir, &target)?;
+            let cert = fs::read(stage.join("cert.der"))?;
+            let command = target.remote_command(receiver.len(), cert.len());
             let data = timeout(
                 Duration::from_secs(90),
                 send(&target, &receiver, &cert, &command),
@@ -234,7 +266,7 @@ async fn finish(
     let ep = link::endpoint(stage, addr)?;
     let mut link = link::Link::connect(&ep, addr)
         .await
-        .context("Debian 已配置，音频连接未通过。请检查局域网 UDP 47831 后重试")?;
+        .context("Linux 已配置，音频连接未通过。请检查局域网 UDP 47831 后重试")?;
     link.command(micdeck_core::Control::Bye).await?;
     link.conn.close(0u32.into(), b"verified");
     ep.wait_idle().await;
@@ -248,6 +280,27 @@ async fn finish(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn select_only_supported_linux_targets() -> Result<()> {
+        assert_eq!(platform(b"Linux x86_64\n")?, Arch::X64);
+        assert_eq!(platform(b"Linux aarch64\r\n")?, Arch::Arm64);
+        assert_eq!(platform(b"Linux arm64\n")?, Arch::Arm64);
+        for line in [
+            "",
+            "Linux",
+            "x86_64",
+            "Darwin arm64",
+            "Linux i686",
+            "Linux armv7l",
+            "Linux aarch64_be",
+            "Linux riscv64",
+            "banner\nLinux x86_64",
+            "Linux x86_64 extra",
+        ] {
+            assert!(platform(line.as_bytes()).is_err(), "{line:?}");
+        }
+        Ok(())
+    }
     #[test]
     fn target_and_reply() -> Result<()> {
         let target = Target::new("alice@laptop", "", None)?;
@@ -297,7 +350,7 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable SSH installation sandbox and isolated UDP 47832"]
+    #[ignore = "requires a disposable SSH installation sandbox and isolated UDP 47832 or 47834"]
     async fn isolated_install() -> Result<()> {
         let fixture = env::var("MD_INSTALL_FIXTURE")?;
         ensure!(
@@ -314,8 +367,13 @@ mod tests {
                 && dir.starts_with(env::current_dir()?.parent().unwrap().join(".tmp"))
         );
         let addr: SocketAddr = env::var("MD_ADDR")?.parse()?;
-        ensure!(addr.port() == 47832);
-        let receiver = bundle::receiver()?;
+        let arch = detect(&target, &format!("{fixture} {PLATFORM_QUERY}")).await?;
+        let port = match arch {
+            Arch::X64 => 47832,
+            Arch::Arm64 => 47834,
+        };
+        ensure!(addr.port() == port);
+        let receiver = arch.receiver()?;
         let stage = pending(&dir, &target)?;
         let cert = fs::read(stage.join("cert.der"))?;
         let command = format!(

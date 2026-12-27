@@ -187,7 +187,13 @@ fn exact_rate_and_downmix_across_callbacks() {
         for block in data.chunks(274) {
             c.push(block, 100, |f| {
                 assert_eq!((f.session, f.seq), (42, count));
-                assert!(f.pcm.chunks_exact(2).all(|v| v == 8192i16.to_le_bytes()));
+                assert!(
+                    f.pcm
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|&v| v == 8192i16.to_le_bytes())
+                );
                 count += 1;
             });
         }

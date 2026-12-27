@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use micdeck_core::{self as core, Control, Frame};
 use quinn::{Connection, Endpoint, Incoming};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::{
     cell::RefCell,
     env,
@@ -24,6 +25,12 @@ pub async fn run() -> Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [cmd, dir] if cmd == "init" => core::init_identity(Path::new(dir)),
+        // Private installer operation. No replacing a concurrent pairing and no
+        // copy fallback if the destination is on another filesystem.
+        [cmd, staged, dest] if cmd == "install-identity" => {
+            renameat_with(CWD, staged, CWD, dest, RenameFlags::NOREPLACE)
+                .context("install new identity")
+        }
         [cmd, dir, addr, extra @ ..] if cmd == "serve" && extra.len() <= 1 => {
             let delay = extra.first().map_or(Ok(20), |s| s.parse::<u32>())?;
             ensure!(matches!(delay, 10 | 20), "delay must be 10 or 20 ms");
@@ -162,9 +169,11 @@ impl Output {
         } else {
             s.resets += 1;
         }
-        if now.duration_since(s.last_report) >= Duration::from_secs(1) {
+        if let Some(last) = s.last_report
+            && now.duration_since(last) >= Duration::from_secs(1)
+        {
             s.report();
-            s.last_report = now;
+            s.last_report = Some(now);
         }
         Ok(())
     }
@@ -177,7 +186,7 @@ struct Playback {
     resets: u64,
     malformed: u64,
     last_age_us: i128,
-    last_report: Instant,
+    last_report: Option<Instant>,
 }
 
 impl Playback {
@@ -189,7 +198,9 @@ impl Playback {
             resets: 0,
             malformed: 0,
             last_age_us: 0,
-            last_report: Instant::now(),
+            last_report: env::var("MICDECK_STATS")
+                .is_ok_and(|s| s == "1")
+                .then(Instant::now),
         }
     }
 

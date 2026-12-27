@@ -12,7 +12,8 @@ use windows_sys::Win32::{
 };
 
 const HELP: &str = "MicDeck [--settings | --startup | --silent | --version | licenses]
-pair <[user@]host> [IPv4] [--no-startup] | devices | probe [name] | export-receiver <new-dir>
+pair <[user@]host> [IPv4] [--no-startup] | devices | probe [name]
+export-receiver <new-dir> [x86_64|aarch64] (default: x86_64)
 init <dir> | tray <dir> <ip:port> | tone <dir> <ip:port> <seconds> <session>";
 
 pub fn run() -> Result<()> {
@@ -60,7 +61,12 @@ pub fn run() -> Result<()> {
             Ok(())
         }
         Some("pair") => install(&args[1..]),
-        Some("export-receiver") if args.len() == 2 => bundle::export(Path::new(&args[1])),
+        Some("export-receiver") if (2..=3).contains(&args.len()) => {
+            let arch = args
+                .get(2)
+                .map_or(Ok(bundle::Arch::X64), |name| bundle::Arch::parse(name))?;
+            bundle::export(Path::new(&args[1]), arch)
+        }
         Some("init") => micdeck_core::init_identity(Path::new(args.get(1).context("init <dir>")?)),
         Some("tone") if args.len() == 5 => tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -96,8 +102,8 @@ pub fn run() -> Result<()> {
                 }
                 while let Ok(f) = cap.frames.try_recv() {
                     total += 1;
-                    for x in f.pcm.chunks_exact(2) {
-                        peak = peak.max(i16::from_le_bytes([x[0], x[1]]).unsigned_abs());
+                    for &x in f.pcm.as_chunks::<2>().0 {
+                        peak = peak.max(i16::from_le_bytes(x).unsigned_abs());
                     }
                 }
             }

@@ -9,7 +9,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-if ($Address.AddressFamily -ne 'InterNetwork') { throw '请输入 Debian 局域网 IPv4 地址' }
+if ($Address.AddressFamily -ne 'InterNetwork') { throw '请输入 Linux 局域网 IPv4 地址' }
 $exe = (Resolve-Path -LiteralPath $ExePath).Path
 if (!$Trial) {
     & $exe pair $SshHost $Address.ToString() | Out-Host
@@ -20,7 +20,7 @@ if (!$Trial) {
 # Developer-only trial. No installed service or real microphone is used.
 function Invoke-MicDeckRemote([string]$Command) {
     ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -- $SshHost $Command
-    if ($LASTEXITCODE) { throw "Debian 端命令失败，退出码 $LASTEXITCODE" }
+    if ($LASTEXITCODE) { throw "Linux 端命令失败，退出码 $LASTEXITCODE" }
 }
 function Copy-MicDeckFile([string]$From,[string]$To) {
     scp -B -o StrictHostKeyChecking=yes -q -- $From $To
@@ -35,7 +35,9 @@ if (Test-Path -LiteralPath $folder) { throw '试用目录已存在' }
 try {
     Invoke-MicDeckRemote "set -eu; hostname -I | tr ' ' '\n' | grep -Fxq '$Address'; test ! -e .config/micdeck; sources=`$(pactl list short sources); if echo `"`$sources`" | grep -w MicDeck; then exit 2; fi; umask 077; mkdir $tag"
     $created=$true
-    & $exe export-receiver $folder | Out-Host
+    $architecture = Invoke-MicDeckRemote 'uname -m'
+    if ($architecture -cnotin 'x86_64','aarch64','arm64') { throw '仅支持 Linux x86-64 和 ARM64' }
+    & $exe export-receiver $folder $architecture | Out-Host
     if ($LASTEXITCODE) { throw '导出接收端失败' }
     & $exe init $folder | Out-Host
     if ($LASTEXITCODE) { throw 'Windows 身份创建失败' }

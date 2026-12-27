@@ -4,7 +4,7 @@
 # stdin: ELF, unit and Windows public DER, then EOF. Only the public reply uses stdout.
 set -efu
 umask 077
-export PATH=/usr/bin:/bin LC_ALL=C
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C
 exec 3>&1 4>&2 >/dev/null 2>/dev/null
 error=ARGS
 stage=
@@ -16,6 +16,7 @@ name=micdeck-linux.service
 
 fail() { error=$1; exit 1; }
 ctl() { timeout -k 1 8 systemctl --user "$@"; }
+property() { ctl show --value -p "$1" "$name"; }
 cleanup() {
     status=$?
     trap - EXIT
@@ -55,14 +56,19 @@ size() {
 size "$1" 67108864 || fail ARGS
 size "$2" 16384 || fail ARGS
 size "$3" 16384 || fail ARGS
-for tool in uname id hostname mktemp flock timeout head stat od tr sha256sum cmp openssl \
-            chmod ln mv rm readlink rmdir mkdir grep base64 systemctl pactl pw-cat stdbuf sleep; do
+for tool in uname id mktemp flock timeout head stat od tr sha256sum cmp openssl \
+            chmod ln rm readlink rmdir mkdir grep base64 systemctl pactl pw-cat stdbuf sleep; do
     command -v "$tool" || fail DEPENDENCY
 done
 uid=$(id -u)
 [ "$uid" != 0 ] || fail PLATFORM
-[ "$(uname -m)" = x86_64 ] || fail PLATFORM
-grep -Eq "^13([.]|$)" /etc/debian_version || fail PLATFORM
+[ "$(uname -s)" = Linux ] || fail PLATFORM
+# ELF e_machine as two little-endian bytes.
+case "$(uname -m)" in
+    x86_64) machine=3e00 ;;
+    aarch64|arm64) machine=b700 ;;
+    *) fail PLATFORM ;;
+esac
 ip=$4
 if [ "$ip" = auto ]; then
     # SSH_CONNECTION is client-address client-port local-address local-port.
@@ -83,9 +89,24 @@ for n in "$a" "$b" "$c" "$d"; do
     case "$n" in ""|0?*|*[!0-9]*) fail ADDRESS ;; esac
     [ "$n" -le 255 ] || fail ADDRESS
 done
-found=
-for local_ip in $(hostname -I); do if [ "$ip" = "$local_ip" ]; then found=yes; fi; done
-[ -n "$found" ] || fail ADDRESS
+[ "$a" != 127 ] || fail ADDRESS
+local_address() {
+    if addresses=$(hostname -I) && [ -n "$addresses" ]; then
+        for local_ip in $addresses; do
+            if [ "$ip" = "$local_ip" ]; then return 0; fi
+        done
+    else
+        # Some distributions ship iproute2 but no hostname -I.
+        addresses=$(ip -o -4 addr show) || fail DEPENDENCY
+        while read -r _ _ family cidr _; do
+            if [ "$family" = inet ] && [ "${cidr%/*}" = "$ip" ]; then return 0; fi
+        done <<END
+$addresses
+END
+    fi
+    return 1
+}
+local_address || fail ADDRESS
 
 error=INSTALL
 case "${HOME-}" in /*) ;; *) fail INSTALL ;; esac
@@ -108,16 +129,21 @@ timeout 3 head -c 1 > "$stage/extra" || fail INPUT
 exec </dev/null
 elf() {
     case "$(od -An -tx1 -N20 "$1" | tr -d " \n")" in
-        7f454c46020101??????????????????0[23]003e00) return 0 ;;
+        7f454c46020101??????????????????0[23]00"$machine") return 0 ;;
         *) return 1 ;;
     esac
+}
+verify() {
+    # OpenSSL 1.1 has no CAstore. Disable it when the option exists.
+    if openssl verify -help 2>&1 | grep -q -- "-no-CAstore"; then set -- -no-CAstore; fi
+    openssl verify -no-CApath -no-CAfile "$@" -trusted "$stage/public.pem" \
+        -check_ss_sig -verify_hostname micdeck.local "$stage/public.pem"
 }
 cert() {
     openssl x509 -inform DER -in "$1" -out "$stage/public.pem" &&
     openssl x509 -in "$stage/public.pem" -outform DER -out "$stage/public.der" &&
     cmp -s "$1" "$stage/public.der" &&
-    openssl verify -no-CApath -no-CAfile -no-CAstore -trusted "$stage/public.pem" \
-        -check_ss_sig -verify_hostname micdeck.local "$stage/public.pem"
+    verify
 }
 elf "$stage/bin" || fail BINARY
 # Pin the LF bytes of linux/systemd/micdeck-linux.service, including ExecStart and WantedBy.
@@ -135,7 +161,7 @@ done
 for p in "$bin" "$identity" "$unit"; do [ ! -L "$p" ] || fail CONFLICT; done
 sources() { timeout 3 pactl list short sources; }
 has_source() { printf "%s\n" "$1" | grep -Eq "^[0-9]+[[:space:]]+MicDeck[[:space:]]"; }
-state=$(ctl show -P LoadState "$name") || [ "$state" = not-found ] || fail SESSION
+state=$(property LoadState) || [ "$state" = not-found ] || fail SESSION
 if [ -e "$identity" ] || [ -e "$bin" ] || [ -e "$unit" ] || [ -L "$link" ] || [ -e "$link" ]; then
     # A retry is read-only, even if the Windows package is newer.
     [ "$state" = loaded ] || fail CONFLICT
@@ -171,7 +197,7 @@ else
     done
     # Atomic no-replace operations. Cross-device installs fail instead of copying.
     ln -T "$stage/bin" "$bin"
-    mv -T --no-copy --update=none-fail "$stage/id" "$identity"
+    timeout 8 "$stage/bin" install-identity "$stage/id" "$identity"
     ln -T "$stage/unit" "$unit"
     ln -sT "$unit" "$link"
     reload=yes
@@ -179,8 +205,8 @@ else
     ctl daemon-reload
 fi
 error=CONFLICT
-[ "$(ctl show -P FragmentPath "$name")" = "$unit" ]
-overrides=$(ctl show -P DropInPaths "$name")
+[ "$(property FragmentPath)" = "$unit" ]
+overrides=$(property DropInPaths)
 [ -z "$overrides" ]
 [ "$(ctl is-enabled "$name")" = enabled ]
 if [ -n "$reload" ]; then
@@ -197,7 +223,7 @@ while :; do
     n=$((n+1))
     sleep .2
 done
-pid=$(ctl show -P MainPID "$name")
+pid=$(property MainPID)
 case "$pid" in ""|0|*[!0-9]*) fail SERVICE ;; esac
 [ "/proc/$pid/exe" -ef "$bin" ] || fail CONFLICT
 # Do not expose the reply until cleanup is complete. A vanished SSH reader

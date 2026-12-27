@@ -93,7 +93,14 @@ async fn timing() -> Result<()> {
             .context("microphone stopped")?;
         // Test-only watermark. Encode the sequence as 24 sign bits after a high-level sync pulse.
         frame.pcm.fill(0);
-        for (i, pair) in frame.pcm.chunks_exact_mut(2).take(104).enumerate() {
+        for (i, pair) in frame
+            .pcm
+            .as_chunks_mut::<2>()
+            .0
+            .iter_mut()
+            .take(104)
+            .enumerate()
+        {
             let value: i16 = if i < 8 {
                 28000
             } else if frame.seq & (1 << ((i - 8) / 4)) != 0 {
@@ -101,7 +108,7 @@ async fn timing() -> Result<()> {
             } else {
                 -12000
             };
-            pair.copy_from_slice(&value.to_le_bytes());
+            *pair = value.to_le_bytes();
         }
         stamps.push((frame.seq, frame.captured_us, capture::now_us()));
         link.send(frame)?;

@@ -1,10 +1,10 @@
 #!/usr/bin/python3 -B
-"""Debian 13: python3 -B linux/tests/install.py /path/to/micdeck-linux
+"""Linux: python3 -B linux/tests/install.py /path/to/micdeck-linux
 
 Everything after sandbox creation runs with a private HOME, /run, devices,
 network namespace, DBus, PipeWire, WirePlumber policy and Pulse server.
-Only the systemd manager is simulated. Unit verification and enablement
-queries use Debian's real systemd tools. No service reaches the host.
+Platform and address queries can be simulated. The user manager is a
+test double, with real systemd unit verification and enablement queries.
 """
 import base64
 import fcntl
@@ -35,17 +35,18 @@ def sandbox():
     ssh = bool(args and args[0] == "--ssh")
     bind = ["--tmpfs", str(HOME)]
     if ssh:
-        root = linux.parent / ".tmp/gui-020"
+        root = linux.parent / ".tmp/install-test"
         if root.resolve() != root:
             raise RuntimeError("unexpected test root")
         test_home = root / "ssh-home"
-        test_home.mkdir(mode=0o700, exist_ok=True)
+        test_home.mkdir(mode=0o700, parents=True, exist_ok=True)
         if test_home.is_symlink():
             raise RuntimeError("unexpected test home")
         bind = ["--bind", str(test_home), str(HOME)]
     # hostname -I excludes the sandbox's loopback. Pass a read-only snapshot.
-    addresses = sp.check_output(["/usr/bin/hostname", "-I"], text=True).strip()
+    addresses = sp.check_output(["hostname", "-I"], text=True).strip() if ssh else "192.0.2.10"
     variables = dict(PATH="/usr/bin:/bin", HOME=str(HOME), LC_ALL="C", TMPDIR="/tmp",
+                     XDG_STATE_HOME="/tmp/state", PULSE_COOKIE="/tmp/pulse-cookie",
                      XDG_RUNTIME_DIR="/run/md", PIPEWIRE_RUNTIME_DIR="/run/md",
                      PIPEWIRE_REMOTE="pipewire-0", PULSE_RUNTIME_PATH="/run/md/pulse",
                      PULSE_SERVER="unix:/run/md/pulse/native",
@@ -61,12 +62,13 @@ def sandbox():
            "--dir", "/var", *bind]
     for key, value in variables.items():
         cmd.extend(["--setenv", key, value])
-    for item in ["passwd", "group", "nsswitch.conf", "ld.so.cache", "debian_version", "ssl/openssl.cnf"]:
+    for item in ["passwd", "group", "nsswitch.conf", "ld.so.cache", "ssl/openssl.cnf"]:
         cmd.extend(["--ro-bind", "/etc/"+item, "/etc/"+item])
     for src, dst in [(binary, "/fixture/receiver"), (linux/"install.sh", "/fixture/install"),
                      (linux/"systemd"/NAME, "/fixture/unit"), (linux/"tests/probe.py", "/fixture/probe"),
                      ("/usr/bin/systemctl", "/fixture/systemctl-real"), (THIS, "/fixture/test.py"),
-                     (THIS, "/usr/bin/hostname"), (THIS, "/usr/bin/systemctl")]:
+                     (THIS, "/usr/bin/hostname"), (THIS, "/usr/bin/ip"), (THIS, "/usr/bin/uname"),
+                     ("/dev/null", "/usr/bin/mv"), (THIS, "/usr/bin/systemctl")]:
         cmd.extend(["--ro-bind", str(src), dst])
     os.execvp("bwrap", [*cmd, "--chdir", str(HOME), "--", "/usr/bin/python3", "-B",
                         "/fixture/test.py", *args])
@@ -99,7 +101,9 @@ def manager(args):
                  "FragmentPath": str(UNIT) if UNIT.is_file() else "",
                  "MainPID": PID.read_text() if PID.is_file() else "0",
                  "DropInPaths": "/foreign.conf" if fault == "override" else ""}
-        print(props[args[3]])
+        if args[2:4] != ["--value", "-p"]:
+            return 1
+        print(props[args[4]])
         return 0
     if action == "is-enabled":
         return sp.call(["/fixture/systemctl-real", "--root=/", "--user", "is-enabled", NAME])
@@ -149,12 +153,16 @@ def graph():
     os.umask(0o077)
     Path("/run/md/pulse").mkdir(parents=True)
     sp.run(["dbus-uuidgen", "--ensure=/etc/machine-id"], check=True)
+    help_text = sp.run(["pw-cat","--help"],env={**os.environ,"LC_ALL":"C"},
+                       capture_output=True,check=True,timeout=2)
+    raw = any(b"--raw" in text.replace(b",",b" ").split()
+              for text in (help_text.stdout,help_text.stderr))
     children = []
     for program, path, args in [
         ("dbus-daemon", "bus", ["--session", "--nofork", "--address=unix:path=/run/md/bus"]),
         ("pipewire", "pipewire-0", []), ("wireplumber", None, ["-p", "policy"]),
         ("pipewire-pulse", "pulse/native", []),
-        ("pw-cat", None, ["--playback", "--target=0", "--media-category=Capture", "--raw",
+        ("pw-cat", None, ["--playback", "--target=0", "--media-category=Capture", *(["--raw"] if raw else []),
                           "--format=s16", "--channels=1", "--rate=48000", "--channel-map=mono",
                           "--properties=media.class=Audio/Source node.name=MD_Reference "
                           "node.virtual=true priority.session=1000 node.autoconnect=false", "-"])]:
@@ -193,6 +201,8 @@ def ssh_run(args):
 
 def suite():
     print("Private network, audio sockets and HOME verified; user manager simulated.", flush=True)
+    assert not Path("/etc/debian_version").exists()
+    assert not os.access("/usr/bin/mv", os.X_OK)
     ip = next(x for x in os.environ["MD_IPS"].split() if "." in x and ":" not in x)
     peer = Path("/tmp/peer")
     other = Path("/tmp/other")
@@ -233,6 +243,23 @@ def suite():
         run("ADDRESS",addr=bad,data=b"")
     run("ADDRESS",SSH_CONNECTION="",data=b"")
     run("ADDRESS",SSH_CONNECTION="::1 22 ::1 22",data=b"")
+    run("ADDRESS",addr="192.0.2.1",MD_FAULT="no-hostname",data=b"")
+    run("DEPENDENCY",MD_FAULT="no-address-tools",data=b"")
+    run("PLATFORM",MD_SYSNAME="Darwin",data=b"")
+    for bad in ["i686","armv7l","riscv64","amd64","aarch64_be"]:
+        run("PLATFORM",MD_MACHINE=bad,data=b"")
+    # A deliberately invalid unit stops each positive probe just after the
+    # ELF check, before a foreign header could ever reach exec.
+    for arch, code in [("x86_64",62),("aarch64",183),("arm64",183)]:
+        header = bytearray(elf[:64])
+        for kind in [2,3]:
+            struct.pack_into("<HH",header,16,kind,code)
+            run("UNIT",parts=(header,b"invalid",cert),MD_MACHINE=arch)
+        for offset, value in [(4,1),(5,2),(6,0),(16,1),(18,62 if code == 183 else 183),(19,1)]:
+            bad = header.copy()
+            bad[offset] = value
+            run("BINARY",parts=(bad,b"invalid",cert),MD_MACHINE=arch)
+    print("PASS Linux ELF64 LE x86_64/aarch64/arm64, wrong OS, class, endian, type and machine",flush=True)
     for data in [elf[:-1], elf+unit[:-1], elf+unit+cert[:-1], elf+unit+cert+b"\x00"]:
         run("INPUT",data=data)
     run("UNIT",parts=(elf,unit+b"\n",cert))
@@ -242,14 +269,30 @@ def suite():
         run("CERTIFICATE",parts=(elf,unit,bad))
     print("PASS lengths, truncated fields, trailing byte, IP, ELF, unit, DER and signature",flush=True)
 
+    staged = Path("/tmp/staged")
+    staged.mkdir()
+    inode = staged.stat().st_ino
+    occupied_dir = Path("/tmp/existing")
+    occupied_dir.mkdir()
+    existing_inode = occupied_dir.stat().st_ino
+    dangling = Path("/tmp/dangling")
+    dangling.symlink_to("/tmp/absent")
+    for dest in [occupied_dir, dangling, Path("/run/cross-device")]:
+        result = sp.run(["/fixture/receiver","install-identity",staged,dest],capture_output=True)
+        assert result.returncode != 0 and staged.stat().st_ino == inode
+    assert occupied_dir.stat().st_ino == existing_inode and dangling.is_symlink()
+    assert not Path("/run/cross-device").exists()
+    print("PASS no replacement of empty directory or symlink, no cross-device copy",flush=True)
+
     lock = os.open(HOME,os.O_RDONLY)
     fcntl.flock(lock,fcntl.LOCK_EX)
     run("BUSY")
     os.close(lock)
-    BIN.parent.mkdir(exist_ok=True)
+    BIN.parent.mkdir(parents=True,exist_ok=True)
     BIN.write_text("keep")
     run("CONFLICT")
     BIN.unlink()
+    IDENTITY.parent.mkdir(exist_ok=True)
     IDENTITY.symlink_to("/tmp/absent")
     run("CONFLICT")
     IDENTITY.unlink()
@@ -279,8 +322,13 @@ def suite():
     assert lost.returncode != 0 and PID.exists()
     assert not list(HOME.glob(".micdeck-install.*")), "staging leak after disconnect"
     prior, pid = snapshot(), PID.read_text()
-    reply = run(addr=ip)
+    reply = run(addr=ip,MD_FAULT="no-hostname")
     assert reply == run() and snapshot() == prior and PID.read_text() == pid
+    foreign = bytearray(elf)
+    foreign[18] = 183 if elf[18] == 62 else 62
+    run("BINARY",parts=(foreign,unit,cert))
+    run("CONFLICT",parts=(foreign,unit,cert),MD_MACHINE="aarch64" if foreign[18] == 183 else "x86_64")
+    print("PASS no debian_version or mv, iproute2 fallback, architecture rechecked on retry")
     assert BIN.read_bytes() == elf and UNIT.read_bytes() == unit
     assert os.readlink(LINK) == str(UNIT)
     assert (IDENTITY/"peer.der").read_bytes() == cert
@@ -310,9 +358,19 @@ def suite():
 
 
 if __name__ == "__main__":
-    if THIS == Path("/usr/bin/hostname"):
+    if THIS == Path("/usr/bin/uname"):
         isolated()
-        if sys.argv[1:] != ["-I"]:
+        print({"-s":os.environ.get("MD_SYSNAME",os.uname().sysname),
+               "-m":os.environ.get("MD_MACHINE",os.uname().machine)}[sys.argv[1]])
+    elif THIS == Path("/usr/bin/ip"):
+        isolated()
+        if sys.argv[1:] != ["-o","-4","addr","show"] or os.environ.get("MD_FAULT") == "no-address-tools":
+            sys.exit(1)
+        for addr in os.environ["MD_IPS"].split():
+            print("2: test0    inet",addr+"/24 scope global test0")
+    elif THIS == Path("/usr/bin/hostname"):
+        isolated()
+        if sys.argv[1:] != ["-I"] or os.environ.get("MD_FAULT") in ("no-hostname","no-address-tools"):
             sys.exit(1)
         print(os.environ["MD_IPS"])
     elif THIS == Path("/usr/bin/systemctl"):

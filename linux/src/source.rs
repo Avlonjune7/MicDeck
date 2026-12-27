@@ -20,6 +20,31 @@ const ZERO: [u8; SIZE] = [0; SIZE];
 const RESERVE: usize = 640;
 const LIMIT: usize = SIZE + SIZE / 2;
 
+// Older pw-cat reads raw stdin for "-" implicitly. Newer versions need
+// --raw to keep stdin out of the sound file decoder.
+async fn supports_raw(pw_cat: &mut tokio::process::Command) -> Result<bool> {
+    let help = timeout(
+        Duration::from_secs(2),
+        pw_cat
+            .arg("--help")
+            .env("LC_ALL", "C")
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .context("pw-cat --help timed out")?
+    .context("run pw-cat --help")?;
+    ensure!(
+        help.status.success(),
+        "pw-cat --help failed: {}",
+        help.status
+    );
+    Ok([help.stdout, help.stderr].iter().any(|text| {
+        text.split(|b| b.is_ascii_whitespace() || *b == b',')
+            .any(|token| token == b"--raw")
+    }))
+}
+
 async fn registered() -> Result<bool> {
     let out = tokio::process::Command::new("pactl")
         .args(["list", "short", "sources"])
@@ -59,14 +84,16 @@ impl Source {
             !timeout(Duration::from_secs(3), registered()).await??,
             "MicDeck already exists"
         );
+        let raw = supports_raw(&mut tokio::process::Command::new("pw-cat")).await?;
         let mut fifo = Fifo::new()?;
         fifo.clear()?;
         // --playback makes stdin the producer. --target=0 disables automatic links.
         // Audio/Source exposes only a microphone. Always process even with no
         // recorder so the next opener cannot hear a previous recorder's tail.
         let child = Command::new("stdbuf")
-            .args(["-i0", "pw-cat", "--playback", "--target=0", "--media-category=Capture",
-                "--raw", "--channels=1", "--channel-map=mono", "--format=s16",
+            .args(["-i0", "pw-cat", "--playback", "--target=0", "--media-category=Capture"])
+            .args(raw.then_some("--raw"))
+            .args(["--channels=1", "--channel-map=mono", "--format=s16",
                 "--latency=128", &format!("--rate={RATE}"),
                 "--properties=media.class=Audio/Source node.name=MicDeck node.description=MicDeck node.virtual=true priority.session=1 node.autoconnect=false node.always-process=true", "-"])
             .stdin(fifo.reader.try_clone()?)
@@ -155,6 +182,34 @@ impl Fifo {
 mod tests {
     use super::*;
     use std::io::Read;
+
+    #[tokio::test]
+    async fn pw_cat_raw_option_and_probe_errors() -> Result<()> {
+        async fn probe(script: &str) -> Result<bool> {
+            supports_raw(tokio::process::Command::new("sh").args(["-c", script])).await
+        }
+        assert!(
+            probe(r#"[ "$0" = --help ] && [ "$LC_ALL" = C ] && echo ' -a, --raw  RAW mode'"#)
+                .await?
+        );
+        assert!(probe("echo --raw >&2").await?);
+        assert!(!probe("echo ' --raw-data --playback --no-raw'").await?);
+        assert!(
+            probe("echo --raw; exit 1")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("failed")
+        );
+        assert!(
+            probe("exec sleep 5")
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+        Ok(())
+    }
 
     #[test]
     fn stalled_graph_retains_only_silence_and_mute_replaces_queued_audio() -> Result<()> {

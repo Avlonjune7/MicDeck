@@ -166,7 +166,7 @@ impl Panel {
             SendMessageW(hwnd, WM_SETICON, ICON_BIG as usize, icon as isize);
             SendMessageW(hwnd, WM_SETICON, ICON_SMALL as usize, icon as isize);
             for (id, hint) in [
-                (HOST, "例如 debian 或 192.168.1.20"),
+                (HOST, "例如 laptop 或 192.168.1.20"),
                 (USER, "使用 SSH 配置"),
             ] {
                 SendMessageW(
@@ -315,7 +315,7 @@ impl Panel {
             MessageBoxW(
                 self.hwnd,
                 w!(
-                    "以后启动 MicDeck 时，若首次连接成功，将自动把选中麦克风的声音传到 Debian。静默启动也会传音。\n\n仅对当前设备生效，断线重连保持静音。确定开启吗？"
+                    "以后启动 MicDeck 时，若首次连接成功，将自动把选中麦克风的声音传到 Linux。静默启动也会传音。\n\n仅对当前设备生效，断线重连保持静音。确定开启吗？"
                 ),
                 w!("允许启动后自动开麦？"),
                 MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2,

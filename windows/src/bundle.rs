@@ -1,8 +1,9 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Storage::Compression::*;
 
 const RECEIVER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/receiver"));
+const ARM64: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/receiver-arm64"));
 const NOTICES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/notices"));
 pub const UNIT: &[u8] = include_bytes!("../../linux/systemd/micdeck-linux.service");
 
@@ -41,16 +42,36 @@ fn unpack(input: &[u8]) -> Result<Vec<u8>> {
     }
 }
 
-pub fn receiver() -> Result<Vec<u8>> {
-    ensure!(
-        !RECEIVER.is_empty(),
-        "当前开发版未嵌入接收端，请使用 GitHub Releases 中的 MicDeck.exe"
-    );
-    unpack(RECEIVER)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arch {
+    X64,
+    Arm64,
 }
 
-pub fn export(dir: &std::path::Path) -> Result<()> {
-    let bytes = receiver()?;
+impl Arch {
+    pub fn parse(name: &str) -> Result<Self> {
+        match name {
+            "x86_64" => Ok(Self::X64),
+            "aarch64" | "arm64" => Ok(Self::Arm64),
+            _ => bail!("接收端仅支持 Linux x86-64 和 ARM64，不支持 32 位系统"),
+        }
+    }
+
+    pub fn receiver(self) -> Result<Vec<u8>> {
+        let bytes = match self {
+            Self::X64 => RECEIVER,
+            Self::Arm64 => ARM64,
+        };
+        ensure!(
+            !bytes.is_empty(),
+            "当前开发版未嵌入对应架构的接收端，请使用 GitHub Releases 中的 MicDeck.exe"
+        );
+        unpack(bytes)
+    }
+}
+
+pub fn export(dir: &std::path::Path, arch: Arch) -> Result<()> {
+    let bytes = arch.receiver()?;
     std::fs::create_dir(dir).context("导出目录必须是不存在的新目录")?;
     std::fs::write(dir.join("micdeck-linux"), bytes)?;
     std::fs::write(dir.join("micdeck-linux.service"), UNIT)?;
@@ -68,13 +89,21 @@ pub fn licenses() -> Result<String> {
 
 #[test]
 fn payloads_match_build_inputs() -> Result<()> {
-    for (key, bytes) in [("MICDECK_RECEIVER", RECEIVER), ("MICDECK_NOTICES", NOTICES)] {
-        if let Some(path) = std::env::var_os(key) {
-            assert_eq!(unpack(bytes)?, std::fs::read(path)?);
-        } else {
-            assert!(bytes.is_empty());
-        }
+    if let Some(path) = std::env::var_os("MICDECK_NOTICES") {
+        assert_eq!(unpack(NOTICES)?, std::fs::read(path)?);
+    } else {
+        assert!(NOTICES.is_empty());
     }
     assert!(licenses()?.starts_with("MIT License"));
+    for (arch, key) in [
+        (Arch::X64, "MICDECK_RECEIVER"),
+        (Arch::Arm64, "MICDECK_RECEIVER_ARM64"),
+    ] {
+        if let Some(path) = std::env::var_os(key) {
+            assert_eq!(arch.receiver()?, std::fs::read(path)?);
+        } else {
+            assert!(arch.receiver().is_err());
+        }
+    }
     Ok(())
 }

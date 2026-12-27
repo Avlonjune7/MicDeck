@@ -231,7 +231,14 @@ async fn exercise(delay: &str) -> Result<()> {
     }
     fs::copy(server.join("cert.der"), sender.join("peer.der"))?;
     fs::copy(sender.join("cert.der"), server.join("peer.der"))?;
-    let child = Command::new(BIN)
+    // Exercise both logging policies, independent of the caller's environment.
+    let diagnostics = delay == "10";
+    let mut receiver = Command::new(BIN);
+    receiver.env_remove("MICDECK_STATS");
+    if diagnostics {
+        receiver.env("MICDECK_STATS", "1");
+    }
+    let child = receiver
         .arg("serve")
         .arg(&server)
         .args(["127.0.0.1:0", delay])
@@ -248,9 +255,16 @@ async fn exercise(delay: &str) -> Result<()> {
         .context("server did not start")?
         .parse()?;
     let logger = std::thread::spawn(move || {
+        let mut reports = Vec::new();
         for line in log.lines().map_while(Result::ok) {
             eprintln!("{line}");
+            if line.starts_with("control=Start(") {
+                reports.push(0);
+            } else if line.starts_with("Stats {") {
+                *reports.last_mut().expect("stats before Start") += 1;
+            }
         }
+        reports
     });
     let ep = client(&sender, "127.0.0.1:0".parse()?)?;
     let connect = || ep.connect(addr, "micdeck.local");
@@ -310,7 +324,20 @@ async fn exercise(delay: &str) -> Result<()> {
     control(&mut tx, &mut rx, Control::Bye).await?;
     next.close(0u32.into(), b"finished");
     f.stop()?;
-    logger.join().unwrap();
+    let reports = logger.join().unwrap();
+    eprintln!("diagnostics={diagnostics} stats_per_stream={reports:?}");
+    if diagnostics {
+        // All streams last over one second, and the marker stream over three.
+        ensure!(
+            matches!(reports.as_slice(), [2..=3, 2..=3, 4..=5]),
+            "missing periodic stats"
+        );
+    } else {
+        ensure!(
+            reports == [1, 1, 1],
+            "expected only mute/disconnect summaries"
+        );
+    }
     ensure!(!present()? && routes()? == before, "cleanup failed");
     ensure!(fs::read_dir(&f.dir)?.count() == 2, "runtime files leaked");
     Ok(())

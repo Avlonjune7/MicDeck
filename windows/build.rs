@@ -20,7 +20,7 @@ mod native {
     };
     use windows_sys::Win32::Storage::Compression::*;
 
-    fn embed(out: &Path, key: &str, file: &str) {
+    fn embed(out: &Path, key: &str, file: &str, machine: Option<u16>) {
         println!("cargo:rerun-if-env-changed={key}");
         let mut packed = Vec::<u8>::new();
         if let Some(path) = env::var_os(key) {
@@ -28,10 +28,13 @@ mod native {
             println!("cargo:rerun-if-changed={}", path.display());
             let data = fs::read(path).unwrap();
             assert!(!data.is_empty() && data.len() < 64 * 1024 * 1024);
-            if file == "receiver" {
+            if let Some(machine) = machine {
                 assert!(
-                    data.starts_with(b"\x7fELF\x02\x01") && data.get(18..20) == Some(&[62, 0]),
-                    "MICDECK_RECEIVER must be a Debian amd64 ELF executable"
+                    data.len() >= 64
+                        && data.starts_with(b"\x7fELF\x02\x01\x01")
+                        && matches!(u16::from_le_bytes([data[16], data[17]]), 2 | 3)
+                        && data[18..20] == machine.to_le_bytes(),
+                    "{key} must be a little-endian ELF64 executable for machine {machine}"
                 );
             }
             let mut handle = null_mut();
@@ -105,7 +108,7 @@ mod native {
                 .chunks_exact(n * 4)
                 .rev()
             {
-                for px in row.chunks_exact(4) {
+                for px in row.as_chunks::<4>().0 {
                     buf.extend([px[2], px[1], px[0], px[3]]);
                 }
             }
@@ -123,8 +126,9 @@ mod native {
         println!("cargo:rerun-if-changed=resources");
         println!("cargo:rerun-if-changed=src/glyph.rs");
         let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-        embed(&out, "MICDECK_RECEIVER", "receiver");
-        embed(&out, "MICDECK_NOTICES", "notices");
+        embed(&out, "MICDECK_RECEIVER", "receiver", Some(62));
+        embed(&out, "MICDECK_RECEIVER_ARM64", "receiver-arm64", Some(183));
+        embed(&out, "MICDECK_NOTICES", "notices", None);
         let mut constants = String::new();
         for line in include_str!("resources/ids.h").lines() {
             let fields: Vec<_> = line.split_whitespace().collect();

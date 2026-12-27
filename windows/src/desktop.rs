@@ -330,12 +330,12 @@ impl App {
         self.link = Some(Connection::start(&self.dir, addr, self.prefs.reconnect)?);
         self.panel.paired(&addr.to_string());
         self.panel.show(false);
-        if self.login {
-            if let Err(e) = self.startup.set(true) {
-                self.login = false;
-                self.panel
-                    .error(&format!("配对已完成，但创建自启项失败。\n{e:#}"));
-            }
+        if self.login
+            && let Err(e) = self.startup.set(true)
+        {
+            self.login = false;
+            self.panel
+                .error(&format!("配对已完成，但创建自启项失败。\n{e:#}"));
         }
         Ok(())
     }
@@ -354,7 +354,7 @@ impl App {
                 false,
             ),
             (None, _) => (
-                "连接 Debian",
+                "连接 Linux",
                 "通过局域网共享这台电脑的麦克风",
                 glyph::RED,
                 "连接并配置",
@@ -362,7 +362,7 @@ impl App {
             ),
             (_, State::Live) => (
                 "正在传音",
-                "Debian 可以听到声音。关闭远控窗口不会停麦。",
+                "Linux 可以听到声音。关闭远控窗口不会停麦。",
                 glyph::GREEN,
                 "立即静音",
                 true,
@@ -385,7 +385,7 @@ impl App {
             }
             (_, State::Connecting) => (
                 "正在连接",
-                "正在连接 Debian 接收端…",
+                "正在连接 Linux 接收端…",
                 glyph::RED,
                 "正在连接…",
                 false,

@@ -10,5 +10,5 @@ publish = false
 anyhow = "1"
 micdeck-core = { path = "../core" }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
-rustix = { version = "1", features = ["pipe"] }
+rustix = { version = "1", features = ["fs", "pipe"] }
 tokio = { version = "1", features = ["full"] }
