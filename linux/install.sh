@@ -148,7 +148,7 @@ cert() {
 elf "$stage/bin" || fail BINARY
 # Pin the LF bytes of linux/systemd/micdeck-linux.service, including ExecStart and WantedBy.
 digest=$(sha256sum < "$stage/unit")
-[ "${digest%% *}" = 73aec2b08514dd4cd108f9271798036519187b735be726053c009a4f74c27fc3 ] || fail UNIT
+[ "${digest%% *}" = 73d798250b185db81ef720b161618724bdf7511bb13fefda8b47f17ae6bd2b3e ] || fail UNIT
 cert "$stage/peer" || fail CERTIFICATE
 exec 9<"$HOME"
 flock -n 9 || fail BUSY
@@ -177,7 +177,12 @@ if [ -e "$identity" ] || [ -e "$bin" ] || [ -e "$unit" ] || [ -L "$link" ] || [ 
     [ "$(stat -c %a "$identity/key.der")" = 600 ]
     [ -x "$bin" ]
     elf "$bin"
-    cmp -s "$unit" "$stage/unit"
+    # A read-only retry may find the previously shipped 20 ms unit.
+    # Never accept a custom unit or replace an existing installation.
+    if ! cmp -s "$unit" "$stage/unit"; then
+        installed=$(sha256sum < "$unit")
+        [ "${installed%% *}" = 73aec2b08514dd4cd108f9271798036519187b735be726053c009a4f74c27fc3 ]
+    fi
     [ "$link" -ef "$unit" ]
     cert "$identity/cert.der"
     openssl x509 -in "$stage/public.pem" -pubkey -noout > "$stage/pub"

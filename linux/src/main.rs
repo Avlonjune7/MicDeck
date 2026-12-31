@@ -3,6 +3,10 @@ mod app;
 #[cfg(target_os = "linux")]
 mod jitter;
 #[cfg(target_os = "linux")]
+mod playout;
+#[cfg(target_os = "linux")]
+mod rate;
+#[cfg(target_os = "linux")]
 mod source;
 
 #[cfg(target_os = "linux")]

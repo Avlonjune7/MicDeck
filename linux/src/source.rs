@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use micdeck_core::{RATE, SAMPLES};
+use micdeck_core::RATE;
 use rustix::{
     io::{Errno, ioctl_fionbio, ioctl_fionread},
     pipe::{SpliceFlags, splice},
@@ -8,17 +8,18 @@ use std::{
     fs::File,
     io::{PipeReader, PipeWriter, Write, pipe},
     process::{Child, Command},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::time::{sleep, timeout};
 
-const SIZE: usize = SAMPLES * 2;
-const ZERO: [u8; SIZE] = [0; SIZE];
-
-// pw-cat calls fread in the graph callback. Keep about two small graph
-// quanta in reserve for the asynchronous 10 ms writer, never a full backlog.
-const RESERVE: usize = 640;
-const LIMIT: usize = SIZE + SIZE / 2;
+// All sizes count mono samples. Between reads, stay three polls ahead
+// of demand. Actual consumption anchors every new cycle, even when the
+// graph changes quantum. Never accumulate more than 26.7 ms in the pipe.
+pub const POLL: Duration = Duration::from_millis(2);
+pub const POLL_SAMPLES: usize = (POLL.as_millis() * RATE as u128 / 1000) as usize;
+const MIN_FILL: usize = POLL_SAMPLES * 3;
+const MAX_FILL: usize = 1_280;
+const STALL: Duration = Duration::from_millis(48);
 
 // Older pw-cat reads raw stdin for "-" implicitly. Newer versions need
 // --raw to keep stdin out of the sound file decoder.
@@ -86,7 +87,7 @@ impl Source {
         );
         let raw = supports_raw(&mut tokio::process::Command::new("pw-cat")).await?;
         let mut fifo = Fifo::new()?;
-        fifo.clear()?;
+        fifo.silence(MAX_FILL)?;
         // --playback makes stdin the producer. --target=0 disables automatic links.
         // Audio/Source exposes only a microphone. Always process even with no
         // recorder so the next opener cannot hear a previous recorder's tail.
@@ -94,7 +95,7 @@ impl Source {
             .args(["-i0", "pw-cat", "--playback", "--target=0", "--media-category=Capture"])
             .args(raw.then_some("--raw"))
             .args(["--channels=1", "--channel-map=mono", "--format=s16",
-                "--latency=128", &format!("--rate={RATE}"),
+                "--latency=256", &format!("--rate={RATE}"),
                 "--properties=media.class=Audio/Source node.name=MicDeck node.description=MicDeck node.virtual=true priority.session=1 node.autoconnect=false node.always-process=true", "-"])
             .stdin(fifo.reader.try_clone()?)
             .spawn().context("start pw-cat with unbuffered stdin")?;
@@ -102,14 +103,18 @@ impl Source {
     }
 
     pub fn clear(&mut self) -> Result<()> {
-        self.fifo.clear()
+        self.fifo.silence(self.fifo.previous)
     }
 
-    pub fn output(&mut self, pcm: Option<&[u8; SIZE]>) -> Result<bool> {
+    pub fn pump(
+        &mut self,
+        now: Instant,
+        render: impl FnOnce(&mut [u8], bool) -> usize,
+    ) -> Result<bool> {
         if let Some(status) = self.child.try_wait()? {
             anyhow::bail!("pw-cat exited: {status}");
         }
-        self.fifo.output(pcm.unwrap_or(&ZERO))
+        self.fifo.pump(now, render)
     }
 }
 
@@ -126,7 +131,10 @@ struct Fifo {
     reader: PipeReader,
     writer: PipeWriter,
     discard: File,
+    // Occupancy after our last write, even if pw-cat has already read it.
     previous: usize,
+    last_read: Instant,
+    stalled: bool,
 }
 
 impl Fifo {
@@ -138,17 +146,19 @@ impl Fifo {
             writer,
             discard: File::options().write(true).open("/dev/null")?,
             previous: 0,
+            last_read: Instant::now(),
+            stalled: false,
         })
     }
 
-    fn clear(&mut self) -> Result<()> {
+    fn silence(&mut self, samples: usize) -> Result<()> {
         loop {
             match splice(
                 &self.reader,
                 None,
                 &self.discard,
                 None,
-                SIZE * 3,
+                MAX_FILL * 2,
                 SpliceFlags::NONBLOCK,
             ) {
                 Ok(0) | Err(Errno::AGAIN) => break,
@@ -156,24 +166,45 @@ impl Fifo {
                 Err(e) => return Err(e.into()),
             }
         }
-        self.writer.write_all(&ZERO)?;
-        self.previous = SIZE;
+        self.writer.write_all(&[0; MAX_FILL * 2][..samples * 2])?;
+        self.previous = samples;
         Ok(())
     }
 
-    fn output(&mut self, pcm: &[u8; SIZE]) -> Result<bool> {
-        let mut pending = ioctl_fionread(&self.reader)? as usize;
-        if pending > LIMIT || pending == self.previous && pending != 0 {
-            // Stopped graph or excess clock drift. Discard old audio immediately.
-            self.clear()?;
+    fn pump(
+        &mut self,
+        now: Instant,
+        render: impl FnOnce(&mut [u8], bool) -> usize,
+    ) -> Result<bool> {
+        let pending = ioctl_fionread(&self.reader)? as usize / 2;
+        // A long scheduler pause can also leave old audio here even if
+        // the reader consumed *some* data during the pause.
+        if !self.stalled && now.duration_since(self.last_read) >= STALL {
+            self.stalled = true;
+            self.silence(MAX_FILL)?;
             return Ok(false);
         }
-        if pending == 0 {
-            self.writer.write_all(&ZERO[..RESERVE])?;
-            pending = RESERVE;
+        if pending < self.previous {
+            self.last_read = now;
+            self.stalled = false;
+        } else if self.stalled {
+            return Ok(false);
         }
-        self.writer.write_all(pcm)?;
-        self.previous = pending + SIZE;
+
+        // A large quantum is accumulated just in time, not an entire cycle
+        // early. E.g. no read for 20 ms is normal at 1024/48000.
+        let elapsed = now.duration_since(self.last_read);
+        let fill = (MIN_FILL + (elapsed.as_secs_f64() * RATE as f64) as usize).min(MAX_FILL);
+        self.previous = pending;
+        if pending < fill {
+            let mut pcm = [0; MAX_FILL * 2];
+            let chunk = &mut pcm[..(fill - pending) * 2];
+            let bytes = render(chunk, pending == 0);
+            debug_assert!(bytes.is_multiple_of(2) && chunk.len() - bytes <= 2 * POLL_SAMPLES);
+            // Each nonblocking write is below Linux PIPE_BUF and thus atomic.
+            self.writer.write_all(&chunk[..bytes])?;
+            self.previous += bytes / 2;
+        }
         Ok(true)
     }
 }
@@ -212,29 +243,87 @@ mod tests {
     }
 
     #[test]
-    fn stalled_graph_retains_only_silence_and_mute_replaces_queued_audio() -> Result<()> {
+    fn changing_quantum_preserves_every_sample_in_the_pipe() -> Result<()> {
         let mut fifo = Fifo::new()?;
-        fifo.clear()?;
-        let mut buf = [1; SIZE];
-        for _ in 0..100 {
-            assert!(!fifo.output(&[9; SIZE])?);
+        let start = Instant::now();
+        let (mut produced, mut consumed) = (0u16, 0u16);
+        let mut poll = 0;
+        let mut read = 0;
+        for quantum in [128, 512, 1024, 256].into_iter().cycle().take(200) {
+            read += quantum;
+            while poll < read {
+                let now = start + Duration::from_secs_f64(poll as f64 / RATE as f64);
+                assert!(fifo.pump(now, |chunk, _| {
+                    for dst in chunk.as_chunks_mut::<2>().0 {
+                        dst.copy_from_slice(&produced.to_le_bytes());
+                        produced = produced.wrapping_add(1);
+                    }
+                    chunk.len()
+                })?);
+                poll += POLL_SAMPLES;
+            }
+            let available = ioctl_fionread(&fifo.reader)? as usize / 2;
+            assert!((quantum..=MAX_FILL).contains(&available));
+            let mut pcm = vec![0; 2 * quantum];
+            fifo.reader.read_exact(&mut pcm)?;
+            for &sample in pcm.as_chunks::<2>().0 {
+                assert_eq!(u16::from_le_bytes(sample), consumed);
+                consumed = consumed.wrapping_add(1);
+            }
         }
-        assert_eq!(ioctl_fionread(&fifo.reader)?, SIZE as u64);
+        Ok(())
+    }
+
+    #[test]
+    fn long_scheduler_pause_discards_partially_consumed_audio() -> Result<()> {
+        let mut fifo = Fifo::new()?;
+        let now = fifo.last_read;
+        assert!(fifo.pump(now, |out, _| {
+            out.fill(7);
+            out.len()
+        })?);
+        let mut first = [0; 128];
+        fifo.reader.read_exact(&mut first)?;
+        assert_eq!(first, [7; 128]);
+        assert!(!fifo.pump(now + STALL, |_, _| panic!())?);
+        let mut pending = [1; MAX_FILL * 2];
+        fifo.reader.read_exact(&mut pending)?;
+        assert_eq!(pending, [0; MAX_FILL * 2]);
+        assert!(fifo.pump(now + STALL + POLL, |out, _| {
+            out.fill(8);
+            out.len()
+        })?);
+        Ok(())
+    }
+
+    #[test]
+    fn stopped_graph_discards_audio_but_normal_slow_reads_do_not() -> Result<()> {
+        let mut fifo = Fifo::new()?;
+        fifo.silence(MAX_FILL)?;
+        let mut buf = [0; 2048];
+        let now = Instant::now();
         fifo.reader.read_exact(&mut buf)?;
-        assert_eq!(buf, ZERO);
-        assert!(fifo.output(&[7; SIZE])?);
-        fifo.reader.read_exact(&mut buf[..RESERVE])?;
+        assert!(fifo.pump(now, |out, _| {
+            out.fill(7);
+            out.len()
+        })?);
+        for ms in [2, 10, 20, 40] {
+            assert!(fifo.pump(now + Duration::from_millis(ms), |out, _| {
+                out.fill(7);
+                out.len()
+            })?);
+        }
+        assert!(!fifo.pump(now + STALL, |_, _| panic!())?);
         fifo.reader.read_exact(&mut buf)?;
-        assert_eq!(buf, [7; SIZE]);
-        assert!(fifo.output(&[8; SIZE])?);
-        assert!(!fifo.output(&[9; SIZE])?);
+        assert_eq!(buf, [0; 2048]);
+        assert!(fifo.pump(now + STALL + POLL, |out, _| {
+            out.fill(8);
+            out.len()
+        })?);
+        fifo.silence(MAX_FILL)?;
+        let mut buf = [1; MIN_FILL * 2];
         fifo.reader.read_exact(&mut buf)?;
-        assert_eq!(buf, ZERO);
-        assert!(fifo.output(&[6; SIZE])?);
-        fifo.clear()?;
-        fifo.reader.read_exact(&mut buf)?;
-        assert_eq!(buf, ZERO);
-        assert_eq!(ioctl_fionread(&fifo.reader)?, 0);
+        assert_eq!(buf, [0; MIN_FILL * 2]);
         Ok(())
     }
 }

@@ -97,8 +97,10 @@ chmod 700 ./micdeck-linux
 4. Launch the receiver from its directory. Open the Windows EXE and verify the muted connection. For subsequent logins, your session manager can launch the same receiver command with absolute paths.
 
 ```sh
-./micdeck-linux serve ./identity 0.0.0.0:47831 20
+./micdeck-linux serve ./identity 0.0.0.0:47831 10
 ```
+
+The final argument sets the receiver's jitter buffer in milliseconds. The unit in this source tree uses `10`. Try `20` if packet arrival times vary considerably. This adds about one frame of waiting. The v0.3.0 unit still uses `20` until you replace it on Linux. Updating the Windows EXE alone leaves it unchanged.
 
 ## Troubleshooting
 
@@ -111,7 +113,15 @@ chmod 700 ./micdeck-linux
 journalctl --user -u micdeck-linux.service -n 20
 ```
 
-MicDeck sends 480 mono samples per frame at 48 kHz, 16-bit PCM. A 20 ms jitter buffer absorbs short delays. Late packets are discarded and gaps produce silence. The virtual input does not play audio through the speakers. There are no recording files. Version 0.3 reports counters when a stream ends. For per-second diagnostics, set `MICDECK_STATS=1` in the receiver's environment when launching it. The system journal controls log retention.
+Windows sends 480 samples every 10 ms as 48 kHz, 16-bit mono PCM over mutually authenticated QUIC. It converts the input first if the rate, channel count or bit depth differs. Linux plays samples on its own clock, making small rate adjustments for sustained clock drift. Late packets are discarded. The PipeWire virtual input uses `pw-cat` and does not route audio to speakers.
+
+For dropouts, check the counters for the same stream. `missing` counts frames unavailable at playout, `skipped` counts frames skipped to clear a backlog and `pipe_resets` tracks output pipe resets. Total latency depends on the PipeWire block size and the recording application's buffers as well as the jitter buffer.
+
+Heavy system load can cause dropouts even when all three counters are zero. Run `pw-top` while streaming and watch the `ERR` column for **MicDeck** and the recorder. If either count rises during a dropout, pause the intensive task and compare another run. In this source tree, `pipe_empty` counts how often the receiver found the pipe empty at refill time. That count alone cannot tell you whether there was a gap in the recording.
+
+In this source tree, `tail` counts waits for another frame at the end of a stream. This alone does not establish packet loss. `recovered` counts late frames played using time already available in the pipe. `resampled` counts frames adjusted for clock drift. `last_wall_age_us` includes the difference between the two system clocks, so it cannot measure one-way latency on its own.
+
+Neither end saves recordings. Other applications with recording permission can save audio. Version 0.3 reports counters when a stream ends. For per-second diagnostics, set `MICDECK_STATS=1` in the receiver's environment when launching it. The system journal controls log retention.
 
 ## Update or remove
 

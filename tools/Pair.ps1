@@ -45,7 +45,7 @@ try {
     Invoke-MicDeckRemote "set -eu; cd $tag; chmod 700 micdeck-linux; ./micdeck-linux init ."
     Copy-MicDeckFile (Join-Path $folder 'cert.der') "${SshHost}:$tag/peer.der"
     Copy-MicDeckFile "${SshHost}:$tag/cert.der" (Join-Path $folder 'peer.der')
-    Invoke-MicDeckRemote "systemd-run --user --collect --unit=$tag --property=RuntimeMaxSec=45 `"`$HOME/$tag/micdeck-linux`" serve `"`$HOME/$tag`" $endpoint 20"
+    Invoke-MicDeckRemote "systemd-run --user --collect --unit=$tag --property=RuntimeMaxSec=45 `"`$HOME/$tag/micdeck-linux`" serve `"`$HOME/$tag`" $endpoint 10"
     $started=$true
     Invoke-MicDeckRemote "set -eu; sleep 1; systemctl --user is-active $tag; pactl list short sources | grep -w MicDeck"
     & $exe tone $folder $endpoint 3 47832 | Out-Host

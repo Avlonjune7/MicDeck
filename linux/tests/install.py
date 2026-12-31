@@ -324,6 +324,16 @@ def suite():
     prior, pid = snapshot(), PID.read_text()
     reply = run(addr=ip,MD_FAULT="no-hostname")
     assert reply == run() and snapshot() == prior and PID.read_text() == pid
+    legacy = unit.replace(b":47831 10\n", b":47831 20\n")
+    assert legacy != unit
+    run("UNIT", parts=(elf, legacy, cert))
+    UNIT.write_bytes(legacy)
+    old = snapshot()
+    assert run() == reply and snapshot() == old and PID.read_text() == pid
+    UNIT.write_bytes(legacy + b"\n")
+    run("CONFLICT")
+    UNIT.write_bytes(unit)
+    print("PASS read-only retry of the shipped 20 ms unit and rejection of modified units")
     foreign = bytearray(elf)
     foreign[18] = 183 if elf[18] == 62 else 62
     run("BINARY",parts=(foreign,unit,cert))

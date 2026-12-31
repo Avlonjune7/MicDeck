@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 //! cargo test -p micdeck-linux --test live -- --ignored --nocapture
 //! Uses the local Pulse server, a disposable identity pair and loopback only.
+//! MICDECK_TEST_EXACT=1 also checks every sample on a clock-locked 48 kHz graph.
 use anyhow::{Context, Result, ensure};
 use micdeck_core::{Control, Frame, client, control, hello};
 use quinn::Connection;
@@ -152,13 +153,25 @@ async fn tail(child: &mut tokio::process::Child) -> Result<()> {
 // drops and duplicates that a steady sine wave can conceal.
 async fn markers(conn: &Connection, monitor: &mut tokio::process::Child) -> Result<()> {
     const COUNT: usize = 300;
+    let exact = env::var("MICDECK_TEST_EXACT").is_ok_and(|v| v == "1");
+    let sample = |position: usize| -> i16 {
+        if position.is_multiple_of(480) {
+            20000 + (position / 480) as i16
+        } else if exact {
+            (position * 337 % 24001) as i16 - 12000
+        } else {
+            0
+        }
+    };
     let send = async {
         let mut clock = interval(Duration::from_millis(10));
         let mut sent = Vec::with_capacity(COUNT);
         for i in 0..COUNT {
             clock.tick().await;
             let mut pcm = [0; 960];
-            pcm[..2].copy_from_slice(&(20000 + i as i16).to_le_bytes());
+            for (k, dst) in pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                dst.copy_from_slice(&sample(i * 480 + k).to_le_bytes());
+            }
             let captured_us = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros() as u64;
             sent.push(std::time::Instant::now());
             conn.send_datagram(
@@ -177,13 +190,24 @@ async fn markers(conn: &Connection, monitor: &mut tokio::process::Child) -> Resu
     let read = async {
         let stream = monitor.stdout.as_mut().unwrap();
         let mut found = Vec::new();
+        let mut position = 0;
         for _ in 0..COUNT + 20 {
             let mut bytes = [0; 960];
             stream.read_exact(&mut bytes).await?;
             let now = std::time::Instant::now();
-            for &sample in bytes.as_chunks::<2>().0 {
-                let value = i16::from_le_bytes(sample);
-                if value != 0 {
+            for &pair in bytes.as_chunks::<2>().0 {
+                let value = i16::from_le_bytes(pair);
+                if exact {
+                    if value == 0 && (position == 0 || position == COUNT * 480) {
+                        continue;
+                    }
+                    ensure!(
+                        position < COUNT * 480 && value == sample(position),
+                        "PCM mismatch at sample {position}"
+                    );
+                    position += 1;
+                }
+                if value != 0 && (!exact || value >= 20000) {
                     ensure!(
                         (20000..20000 + COUNT as i16).contains(&value),
                         "unknown marker"
@@ -191,6 +215,13 @@ async fn markers(conn: &Connection, monitor: &mut tokio::process::Child) -> Resu
                     found.push(((value - 20000) as usize, now));
                 }
             }
+        }
+        if exact {
+            ensure!(
+                position == COUNT * 480,
+                "incomplete PCM at sample {position}"
+            );
+            eprintln!("exact_pcm_samples={position}");
         }
         Ok::<_, anyhow::Error>(found)
     };
@@ -246,14 +277,20 @@ async fn exercise(delay: &str) -> Result<()> {
         .spawn()?;
     let child = f.server.insert(child);
     let mut log = BufReader::new(child.stderr.take().unwrap());
-    let mut ready = String::new();
-    log.read_line(&mut ready)?;
-    eprint!("{ready}");
-    let addr: SocketAddr = ready
-        .split_whitespace()
-        .find_map(|s| s.strip_prefix("addr="))
-        .context("server did not start")?
-        .parse()?;
+    // pw-cat can print a warning (e.g. client-rt.conf on older clients)
+    // before the receiver advertises its address.
+    let addr: SocketAddr = loop {
+        let mut line = String::new();
+        ensure!(log.read_line(&mut line)? != 0, "server did not start");
+        eprint!("{line}");
+        if let Some(ready) = line.strip_prefix("MicDeck ready addr=") {
+            break ready
+                .split_whitespace()
+                .next()
+                .context("missing address")?
+                .parse()?;
+        }
+    };
     let logger = std::thread::spawn(move || {
         let mut reports = Vec::new();
         for line in log.lines().map_while(Result::ok) {

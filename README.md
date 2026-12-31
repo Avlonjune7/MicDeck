@@ -36,6 +36,27 @@ Prefer to set it up yourself? Verify the download, open the EXE, select your mic
 
 ## Resource use and latency
 
+### Two-machine tests of this source tree
+
+Windows x64 sent audio over a LAN to an isolated PipeWire graph on Debian 13 x86-64. The same receiver ran with the default 10 ms jitter buffer and the optional 20 ms buffer. The latency requested by `parec` stayed at 10 ms. Across eight PCM runs, **all 14.4 million samples in 30,000 frames matched** with no missing, repeated or displaced frames.
+
+| Samples per PipeWire cycle | Time per setting | 10 ms buffer, median / P95 | 20 ms buffer, median / P95 |
+| ---: | ---: | ---: | ---: |
+| 128 | 30 s | 28.1 / 29.4 ms | 35.5 / 36.8 ms |
+| 256 | 60 s | 29.6 / 32.2 ms | 41.2 / 43.7 ms |
+| 512 | 30 s | 35.4 / 40.2 ms | 47.6 / 52.4 ms |
+| 1024 | 30 s | 48.8 / 58.4 ms | 63.2 / 72.8 ms |
+
+Timing starts at synthetic signal generation on Windows and ends when the Linux recorder reads the marker header. Clock offsets were interpolated between the start and end probes, with estimated uncertainty of ±0.70 to ±1.21 ms. This includes conversion, the send queue, QUIC and the virtual microphone. It excludes hardware and WASAPI capture and downstream app processing. The older results below start at a real capture timestamp.
+
+Five [clock drift tests](AGENTS.md#合成信号验收) used a continuous 997 Hz tone. The 10 ms setting ran for three minutes at nominal speed and two minutes each with the sender clock 500 ppm fast and 500 ppm slow. The 20 ms setting ran for two minutes each at ±100 ppm. No gaps were detected in these 11 minutes. Drift compensation changes sample values, so these runs measured waveform continuity separately.
+
+The table compares the two settings before Windows audio thread priority was adjusted. A follow-up run with the new sender and the same receiver at the default 10 ms setting matched all 7.2 million samples across the four block sizes. The tone stayed continuous for two minutes each at ±500 ppm. At 256 samples per cycle, median latency was 34.8 ms and P95 was 37.3 ms. Scheduling also varies between runs.
+
+**Heavy load can still cause dropouts.** During a full parallel build on the receiver, the isolated PipeWire graph missed processing deadlines. Feeding a complete in-memory tone directly to `pw-cat` reproduced the dropouts with MicDeck bypassed. See [audio diagnostics](INSTALL.md#troubleshooting) for troubleshooting.
+
+### Released versions
+
 The Windows app ran in the tray on a local network. Each state was sampled once a second for 60 seconds on the same two machines.
 
 | Version and side | Muted RAM | Streaming RAM | Muted CPU | Streaming CPU |
@@ -61,7 +82,9 @@ The receiver also passed isolated PipeWire audio tests on Ubuntu 24.04 and Alpin
 
 ## What happens to the audio?
 
-Windows shares the input through WASAPI, so a call or game can usually use it at the same time. MicDeck sends 10 ms frames directly to the paired computer over mutually authenticated QUIC. Neither end saves a recording. At 48 kHz, 16-bit mono, the audio payload is **96 kB/s** while streaming. Protocol overhead adds some network traffic.
+Windows shares the input through WASAPI, so a call or game can usually use it at the same time. MicDeck sends 10 ms PCM frames directly to the paired computer over mutually authenticated QUIC, without a lossy audio codec. Neither end saves a recording. At 48 kHz, 16-bit mono, the audio payload is **96 kB/s** while streaming. Protocol overhead adds some network traffic.
+
+The sender in this source tree preserves every sample of 48 kHz, 16-bit mono input. Other formats can require downmixing, resampling or bit-depth conversion. The receiver also compensates for sustained clock drift, so end-to-end output can differ from the original samples. For low levels, dropouts or high latency, see [troubleshooting](INSTALL.md#troubleshooting).
 
 Sign-in launch and quiet startup are independent of automatic capture. Capture starts muted by default. Closing the settings window normally leaves MicDeck in the tray. **Mute or quit to stop sharing.**
 

@@ -11,6 +11,7 @@ pub struct Stats {
     pub received: u64,
     pub played: u64,
     pub missing: u64,
+    pub tail: u8,
     pub rejected: u64,
     pub skipped: u64,
     pub peak_frames: usize,
@@ -22,11 +23,10 @@ pub struct Jitter {
     pub stats: Stats,
     session: u64,
     delay: u32,
-    queue: BTreeMap<u64, Frame>,
+    queue: BTreeMap<u64, (Frame, Instant)>,
     next: u64,
     due: Option<Instant>,
     playing: bool,
-    empty_ticks: u8,
 }
 
 impl Jitter {
@@ -38,7 +38,6 @@ impl Jitter {
             next: 0,
             due: None,
             playing: false,
-            empty_ticks: 0,
             stats: Stats::default(),
         }
     }
@@ -64,12 +63,30 @@ impl Jitter {
             self.next = resume;
             self.queue.retain(|&n, _| n >= resume);
         }
-        self.queue.insert(seq, frame);
+        self.queue.insert(seq, (frame, now));
         self.stats.received += 1;
         self.stats.peak_frames = self.stats.peak_frames.max(self.queue.len());
     }
 
-    pub fn tick(&mut self, now: Instant) -> Option<Frame> {
+    pub fn deadline(&self) -> Option<Instant> {
+        self.due
+    }
+
+    pub fn waiting(&self) -> bool {
+        self.playing && !self.queue.contains_key(&self.next)
+    }
+
+    pub fn discard(&mut self) {
+        if let Some((&last, _)) = self.queue.last_key_value() {
+            self.next = last + 1;
+        }
+        self.queue.clear();
+        self.due = None;
+        self.playing = false;
+        self.stats.tail = 0;
+    }
+
+    pub fn tick(&mut self, now: Instant) -> Option<(Frame, Instant)> {
         if now < self.due? {
             return None;
         }
@@ -80,19 +97,17 @@ impl Jitter {
         }
         let frame = self.queue.remove(&self.next);
         self.next = self.next.saturating_add(1);
-        if frame.is_some() {
-            self.stats.played += 1;
-            self.empty_ticks = 0;
+        // Count a gap only once audio resumes or a later packet proves
+        // it. Draining a complete stream before Mute is not packet loss.
+        if frame.is_some() || !self.queue.is_empty() {
+            self.stats.missing += u64::from(self.stats.tail) + u64::from(frame.is_none());
+            self.stats.tail = 0;
+            self.stats.played += u64::from(frame.is_some());
         } else {
-            self.stats.missing += 1;
-            if self.queue.is_empty() {
-                self.empty_ticks += 1;
-                if self.empty_ticks >= 2 {
-                    // A slower sender would otherwise stay behind our cursor forever.
-                    self.due = None;
-                    self.playing = false;
-                    self.empty_ticks = 0;
-                }
+            self.stats.tail += 1;
+            if self.stats.tail >= 2 {
+                self.due = None;
+                self.playing = false;
             }
         }
         frame
@@ -122,15 +137,33 @@ mod tests {
             b.push(packet(0), now);
             b.push(packet(1), now);
             assert!(b.tick(due - Duration::from_micros(1)).is_none());
-            assert_eq!(b.tick(due).unwrap().seq, 0);
+            assert_eq!(b.tick(due).unwrap().0.seq, 0);
             b.push(packet(3), due);
-            assert_eq!(b.tick(due + PERIOD).unwrap().seq, 1);
+            assert_eq!(b.tick(due + PERIOD).unwrap().0.seq, 1);
             assert!(b.tick(due + PERIOD * 2).is_none());
             b.push(packet(2), due + PERIOD * 2);
-            assert_eq!(b.tick(due + PERIOD * 3).unwrap().seq, 3);
+            assert_eq!(b.tick(due + PERIOD * 3).unwrap().0.seq, 3);
             assert_eq!(b.stats.rejected, 2);
             assert_eq!(b.stats.missing, 1);
         }
+    }
+
+    #[test]
+    fn trailing_silence_is_only_a_gap_if_more_audio_follows() {
+        let now = Instant::now();
+        let mut b = Jitter::new(7, 10);
+        b.push(packet(0), now);
+        assert_eq!(b.tick(now + PERIOD).unwrap().0.seq, 0);
+        assert!(b.tick(now + PERIOD * 2).is_none());
+        assert_eq!(b.stats.missing, 0);
+        b.push(packet(2), now + PERIOD * 2);
+        assert_eq!(b.tick(now + PERIOD * 3).unwrap().0.seq, 2);
+        assert_eq!(b.stats.missing, 1);
+        assert!(b.tick(now + PERIOD * 4).is_none());
+        assert!(b.tick(now + PERIOD * 5).is_none());
+        assert_eq!(b.stats.missing, 1);
+        assert_eq!(b.stats.tail, 2);
+        assert_eq!(b.deadline(), None);
     }
 
     #[test]
@@ -162,7 +195,7 @@ mod tests {
                     b.push(packet(seq), now);
                     seq += 1;
                 }
-                if let Some(frame) = b.tick(now) {
+                if let Some((frame, _)) = b.tick(now) {
                     assert!(last.is_none_or(|n| n < frame.seq));
                     last = Some(frame.seq);
                 }
@@ -178,13 +211,13 @@ mod tests {
         let mut b = Jitter::new(7, 10);
         let now = Instant::now();
         b.push(packet(0), now);
-        assert_eq!(b.tick(now + PERIOD).unwrap().seq, 0);
+        assert_eq!(b.tick(now + PERIOD).unwrap().0.seq, 0);
         assert!(b.tick(now + PERIOD * 2).is_none());
         assert!(b.tick(now + PERIOD * 3).is_none());
         b.push(packet(1), now + PERIOD * 4);
         b.push(packet(200), now + PERIOD * 4);
         assert!(b.tick(now + PERIOD * 4).is_none());
-        assert_eq!(b.tick(now + PERIOD * 5).unwrap().seq, 200);
+        assert_eq!(b.tick(now + PERIOD * 5).unwrap().0.seq, 200);
         assert_eq!(b.stats.rejected, 1);
     }
 }

@@ -1,5 +1,5 @@
 use crate::{
-    jitter::{Jitter, PERIOD},
+    playout::Playout,
     source::{self, Source},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -32,7 +32,7 @@ pub async fn run() -> Result<()> {
                 .context("install new identity")
         }
         [cmd, dir, addr, extra @ ..] if cmd == "serve" && extra.len() <= 1 => {
-            let delay = extra.first().map_or(Ok(20), |s| s.parse::<u32>())?;
+            let delay = extra.first().map_or(Ok(10), |s| s.parse::<u32>())?;
             ensure!(matches!(delay, 10 | 20), "delay must be 10 or 20 ms");
             serve(Path::new(dir), addr.parse()?, delay).await
         }
@@ -49,9 +49,9 @@ async fn serve(dir: &Path, addr: SocketAddr, delay: u32) -> Result<()> {
         source: Source::open().await?,
         stream: None,
     });
-    // Both futures run on this one task. Neither holds a borrow across an await.
-    // Keep feeding the audio graph through idle, handshakes and control writes.
-    let mut clock = time::interval(PERIOD);
+    // Service PipeWire even during handshakes and control writes. Observing
+    // the pipe more often does not speed up the graph's sample clock.
+    let mut clock = time::interval(source::POLL);
     clock.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let network = listen(&ep, &output, delay);
     tokio::pin!(network);
@@ -61,8 +61,10 @@ async fn serve(dir: &Path, addr: SocketAddr, delay: u32) -> Result<()> {
             _ = term.recv() => break,
             _ = interrupt.recv() => break,
             _ = hangup.recv() => break,
-            _ = clock.tick() => output.borrow_mut().tick()?,
+            // Drain already readable frames and mute commands before
+            // deciding that a packet missed this playout deadline.
             result = &mut network => return result,
+            _ = clock.tick() => output.borrow_mut().tick()?,
         }
     }
     output.borrow_mut().mute()?;
@@ -129,7 +131,14 @@ async fn receive(incoming: Incoming, output: &RefCell<Output>, delay: u32) -> Re
         if let Control::Start(id) = control {
             output.borrow_mut().stream = Some(Playback::new(id, delay, conn.clone()));
         }
-        eprintln!("control={control:?}");
+        if env::var("MICDECK_STATS").is_ok_and(|s| s == "1") {
+            eprintln!(
+                "control={control:?} linux_us={}",
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros()
+            );
+        } else {
+            eprintln!("control={control:?}");
+        }
         timeout(Duration::from_secs(1), core::ack(&mut tx)).await??;
         if control == Control::Bye {
             tx.finish()?;
@@ -146,8 +155,8 @@ struct Output {
 
 impl Output {
     fn mute(&mut self) -> Result<()> {
-        self.source.clear()?;
         if let Some(s) = self.stream.take() {
+            self.source.clear()?;
             s.report();
         }
         Ok(())
@@ -155,19 +164,19 @@ impl Output {
 
     fn tick(&mut self) -> Result<()> {
         let now = Instant::now();
+        let running = self.source.pump(now, |out, empty| {
+            if let Some(s) = &mut self.stream {
+                s.pipe_empty += u64::from(empty);
+                s.audio.render(now, out, source::POLL_SAMPLES)
+            } else {
+                out.len()
+            }
+        })?;
         let Some(s) = &mut self.stream else {
-            self.source.output(None)?;
             return Ok(());
         };
-        let frame = s.buffer.tick(now);
-        if self.source.output(frame.as_ref().map(|f| &f.pcm))? {
-            if let Some(f) = frame {
-                s.written += 1;
-                let wall = SystemTime::now().duration_since(UNIX_EPOCH)?.as_micros();
-                s.last_age_us = wall as i128 - i128::from(f.captured_us);
-            }
-        } else {
-            s.resets += 1;
+        if !running {
+            s.audio.discard();
         }
         if let Some(last) = s.last_report
             && now.duration_since(last) >= Duration::from_secs(1)
@@ -181,11 +190,9 @@ impl Output {
 
 struct Playback {
     conn: Connection,
-    buffer: Jitter,
-    written: u64,
-    resets: u64,
+    audio: Playout,
     malformed: u64,
-    last_age_us: i128,
+    pipe_empty: u64,
     last_report: Option<Instant>,
 }
 
@@ -193,11 +200,9 @@ impl Playback {
     fn new(id: u64, delay: u32, conn: Connection) -> Self {
         Self {
             conn,
-            buffer: Jitter::new(id, delay),
-            written: 0,
-            resets: 0,
+            audio: Playout::new(id, delay),
             malformed: 0,
-            last_age_us: 0,
+            pipe_empty: 0,
             last_report: env::var("MICDECK_STATS")
                 .is_ok_and(|s| s == "1")
                 .then(Instant::now),
@@ -206,7 +211,7 @@ impl Playback {
 
     fn push(&mut self, data: &[u8]) {
         if let Some(frame) = Frame::decode(data) {
-            self.buffer.push(frame, Instant::now());
+            self.audio.buffer.push(frame, Instant::now());
         } else {
             self.malformed += 1;
         }
@@ -214,13 +219,19 @@ impl Playback {
 
     fn report(&self) {
         eprintln!(
-            "{:?} written={} pipe_resets={} malformed={} rtt_us={} last_wall_age_us={}",
-            self.buffer.stats,
-            self.written,
-            self.resets,
+            "{:?} written={} pipe_resets={} malformed={} rtt_us={} last_wall_age_us={} rate_ppm={} peak_ppm={} adjusted_samples={} resampled={} recovered={} pipe_empty={}",
+            self.audio.buffer.stats,
+            self.audio.written,
+            self.audio.resets,
             self.malformed,
             self.conn.rtt().as_micros(),
-            self.last_age_us
+            self.audio.last_age_us,
+            self.audio.ppm(),
+            self.audio.peak_ppm,
+            self.audio.adjusted,
+            self.audio.resampled,
+            self.audio.recovered,
+            self.pipe_empty,
         );
     }
 }

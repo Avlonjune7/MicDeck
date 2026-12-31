@@ -58,13 +58,16 @@ fn provider() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 fn transport() -> Arc<TransportConfig> {
+    // Quinn charges per-datagram metadata against both byte limits. Budget a
+    // KiB per 984-byte frame so a three-frame capture burst fits before a poll.
+    const SLOT: usize = 1024;
     let mut cfg = TransportConfig::default();
     cfg.keep_alive_interval(Some(Duration::from_millis(500)))
         .max_idle_timeout(Some(Duration::from_secs(3).try_into().unwrap()))
         .max_concurrent_bidi_streams(1u32.into())
         .max_concurrent_uni_streams(0u32.into())
-        .datagram_send_buffer_size(3 * 984)
-        .datagram_receive_buffer_size(Some(8 * 984));
+        .datagram_send_buffer_size(3 * SLOT)
+        .datagram_receive_buffer_size(Some(8 * SLOT));
     Arc::new(cfg)
 }
 

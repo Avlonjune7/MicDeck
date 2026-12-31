@@ -17,6 +17,8 @@ mod pair;
 #[cfg(windows)]
 mod panel;
 #[cfg(windows)]
+mod priority;
+#[cfg(windows)]
 mod settings;
 #[cfg(windows)]
 mod tray;

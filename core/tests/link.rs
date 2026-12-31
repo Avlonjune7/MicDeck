@@ -34,8 +34,13 @@ async fn authenticated_link() -> Result<()> {
             assert_eq!(read_control(&mut rx).await?, expected);
             ack(&mut tx).await?;
             if expected == Control::Start(9) {
-                let frame = Frame::decode(&conn.read_datagram().await?).unwrap();
-                assert_eq!((frame.session, frame.seq, frame.pcm[959]), (9, 0, 42));
+                let mut seen = [false; 3];
+                for _ in 0..3 {
+                    let frame = Frame::decode(&conn.read_datagram().await?).unwrap();
+                    assert_eq!((frame.session, frame.pcm[959]), (9, 42));
+                    seen[frame.seq as usize] = true;
+                }
+                assert_eq!(seen, [true; 3]);
             }
         }
         tx.finish()?;
@@ -47,16 +52,23 @@ async fn authenticated_link() -> Result<()> {
         let (mut tx, mut rx) = conn.open_bi().await?;
         hello(&mut tx, &mut rx).await?;
         control(&mut tx, &mut rx, Control::Start(9)).await?;
-        conn.send_datagram(
-            Frame {
+        // A single WASAPI wakeup can fill the three-frame capture queue.
+        // Send the burst before yielding to Quinn on this current-thread runtime.
+        for seq in 0..3 {
+            let data = Frame {
                 session: 9,
-                seq: 0,
+                seq,
                 captured_us: 10,
                 pcm: [42; 960],
             }
-            .encode()
-            .into(),
-        )?;
+            .encode();
+            assert!(
+                conn.datagram_send_buffer_space() >= data.len(),
+                "queue full before frame {seq}"
+            );
+            conn.send_datagram(data.into())?;
+        }
+        assert!(conn.datagram_send_buffer_space() < 984);
         control(&mut tx, &mut rx, Control::Mute).await?;
         control(&mut tx, &mut rx, Control::Bye).await?;
         conn.close(0u32.into(), b"done");
