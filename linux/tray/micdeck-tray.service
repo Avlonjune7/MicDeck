@@ -1,0 +1,16 @@
+[Unit]
+Description=MicDeck tray status
+After=micdeck-linux.service
+
+[Service]
+Type=dbus
+BusName=io.github.Avlonjune7.MicDeck.Tray
+ExecStart=/usr/bin/python3 -IB %h/.local/share/micdeck-tray/micdeck_tray.py
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=yes
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=default.target
